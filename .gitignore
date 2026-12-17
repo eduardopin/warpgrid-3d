@@ -38,3 +38,10 @@ tests/test_spec23_hicache_host_asan
 assets/demo-x/
 assets/qwen4-4way-demo.mov
 __pycache__/
+
+# WarpGrid 3D specialized binaries
+warpgrid-3d
+tests/test_wg3d_dit
+tests/test_wg3d_host
+tests/test_wg3d_m2a_parity
+tests/test_wg3d_sparse_dec
