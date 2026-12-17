@@ -259,6 +259,20 @@ static bool q4_gfx1100_enabled(const char* option) {
     return !env || std::atoi(env) != 0;
 }
 
+// Keep the single-query selector scoped to the validated wave32 target.
+// The WMMA prefill allowlist includes other RDNA3 and RDNA4 devices.
+static bool q4_decode_radix_enabled() {
+    static const bool gfx1100 = [] {
+        int dev = 0;
+        hipDeviceProp_t prop{};
+        return hipGetDevice(&dev) == hipSuccess && hipGetDeviceProperties(&prop, dev) == hipSuccess &&
+               prop.warpSize == 32 && strncmp(prop.gcnArchName, "gfx1100", 7) == 0 &&
+               (!prop.gcnArchName[7] || prop.gcnArchName[7] == ':');
+    }();
+    const char* setting = std::getenv("WARPGRID_Q4_QSA_DECODE_RADIX");
+    return gfx1100 && (!setting || std::atoi(setting) != 0);
+}
+
 static bool q4_rocm_force_scalar_moe() {
     const char* env = std::getenv("WARPGRID_Q4_ROCM_MOE_MODE");
     return env && strcmp(env, "scalar") == 0;
@@ -3651,15 +3665,35 @@ __global__ void qwen4_sparse_attn_gqa8_gfx950_kernel(
 #endif
 }
 
+// One block per selected four-token group. Fetch both BF16 planes directly
+// from mapped RAM, keeping the absolute offsets expected by sparse attention.
+// The last group can include the token just written by QK prep. Never read
+// that token from the mirror or overwrite it in the device stage.
+__global__ void qwen4_gather_kv_gfx1100_kernel(
+    const int32_t* __restrict__ selected, int group_budget, int pos,
+    const uint4* __restrict__ host_k, const uint4* __restrict__ host_v,
+    uint4* __restrict__ stage_k, uint4* __restrict__ stage_v) {
+    constexpr int vectors_per_row = 2 * 256 / 8;
+    const int i = blockIdx.x;
+    const int group = i < group_budget ? selected[i] : pos / 4;
+    if (group < 0) return;
+    const int row = group * 4 + threadIdx.x / vectors_per_row;
+    if (row >= pos) return;
+    const size_t j = (size_t)row * vectors_per_row + threadIdx.x % vectors_per_row;
+    const uint4 k = host_k[j], v = host_v[j];
+    stage_k[j] = k;
+    stage_v[j] = v;
+}
+
 void launch_qwen4_sparse_attn(
     const __hip_bfloat16* q, const __hip_bfloat16* gate,
-    const __hip_bfloat16* k_cache, const __hip_bfloat16* v_cache,
+    __hip_bfloat16* k_cache, __hip_bfloat16* v_cache,
     const __hip_bfloat16* idx_q, const __hip_bfloat16* comp_k_cache,
     float* d_group_scores, int32_t* d_selected_groups,
     __hip_bfloat16* out,
     int T, int start_pos, int Hq, int Hkv, int head_dim,
     int idx_heads, int idx_dim, int compress_ratio, int budget,
-    hipStream_t stream) {
+    hipStream_t stream, const Qwen4MappedKV* history) {
     if (T <= 0) return;
     int max_pos = start_pos + T - 1;
     int group_budget = budget / compress_ratio;
@@ -3681,7 +3715,10 @@ void launch_qwen4_sparse_attn(
             hipLaunchKernelGGL(qwen4_qsa_score_groups_kernel, dim3((max_groups + threads - 1) / threads, T), dim3(threads), 0, stream,
                                idx_q, comp_k_cache, d_group_scores, T, start_pos, max_groups, idx_heads, idx_dim, compress_ratio);
         }
-        if (tiled && max_groups >= 4096) {
+        // One query still uses the scalar score kernel. Its nonnegative
+        // scores can use the same exact radix cutoff as tiled prefill.
+        const bool decode = T == 1 && idx_heads == 4 && idx_dim == 128 && compress_ratio == 4;
+        if (max_groups >= 4096 && (tiled || (decode && q4_decode_radix_enabled()))) {
             hipLaunchKernelGGL(qwen4_qsa_topk_groups_kernel<true>, dim3(T), dim3(256), 0, stream,
                                d_group_scores, d_selected_groups, T, start_pos, max_groups, compress_ratio, group_budget);
         } else {
@@ -3689,6 +3726,19 @@ void launch_qwen4_sparse_attn(
                                d_group_scores, d_selected_groups, T, start_pos, max_groups, compress_ratio, group_budget);
         }
         sel_ptr = d_selected_groups;
+    }
+    if (history) {
+        if (T != 1 || !sel_ptr || !history->k || !history->v ||
+            Hkv != 2 || head_dim != 256 || compress_ratio != 4)
+            throw std::invalid_argument("Qwen4 mapped KV requires sparse single-token decode with 2x256 KV and four-token groups");
+        // A tail of one contains only the current token. A full group is
+        // already handled by the selector, including when pos % 4 == 3.
+        const int tail = (start_pos + 1) % 4;
+        hipLaunchKernelGGL(qwen4_gather_kv_gfx1100_kernel,
+                           dim3(group_budget + (tail > 1)), dim3(256), 0, stream,
+                           sel_ptr, group_budget, start_pos,
+                           reinterpret_cast<const uint4*>(history->k), reinterpret_cast<const uint4*>(history->v),
+                           reinterpret_cast<uint4*>(k_cache), reinterpret_cast<uint4*>(v_cache));
     }
     if (head_dim == 256 && compress_ratio == 4 && Hq == Hkv * 8 && q4_host_is_gfx950() && T >= 16) {
         hipLaunchKernelGGL(qwen4_sparse_attn_gqa8_gfx950_kernel, dim3(T, Hkv), dim3(256), 0, stream,
@@ -4861,6 +4911,37 @@ __global__ void qwen4_moe_router_kernel(
             topk_weights[(size_t)t * K + k] *= inv_w;
         }
     }
+}
+
+// One grid for all misses in a single decode layer. Each projection has the
+// same packed size even though the down projection is transposed in shape.
+__global__ void qwen4_expert_gather_gfx1100_kernel(
+    Qwen4ExpertBatch batch, Qwen4ExpertPool pool, int weights, int scales) {
+    const auto entry = batch.entries[blockIdx.z];
+    const int proj = blockIdx.y;
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+    const int span = weights + scales;
+    if (j >= span) return;
+    const auto* src = reinterpret_cast<const uint4*>(entry.src);
+    const uint4 data = src[proj * span + j];
+    if (j < weights)
+        reinterpret_cast<uint4*>(pool.weights[proj])[(size_t)entry.slot * weights + j] = data;
+    else
+        reinterpret_cast<uint4*>(pool.scales[proj])[(size_t)entry.slot * scales + j - weights] = data;
+    if (j == 0)
+        pool.globals[proj][entry.slot] = reinterpret_cast<const float*>(src + 3 * span)[proj];
+}
+
+void launch_qwen4_expert_gather(Qwen4ExpertBatch batch, int count, Qwen4ExpertPool pool,
+                                size_t weight_bytes, size_t scale_bytes, hipStream_t stream) {
+    if (!count) return;
+    if (count < 0 || count > Qwen4ExpertBatch::capacity || !weight_bytes || !scale_bytes ||
+        (weight_bytes | scale_bytes) % sizeof(uint4))
+        throw std::invalid_argument("invalid Qwen4 expert gather batch or vector alignment");
+    const int weights = weight_bytes / sizeof(uint4), scales = scale_bytes / sizeof(uint4);
+    hipLaunchKernelGGL(qwen4_expert_gather_gfx1100_kernel,
+                       dim3((weights + scales + 255) / 256, 3, count), dim3(256), 0, stream,
+                       batch, pool, weights, scales);
 }
 
 void launch_qwen4_moe_router(

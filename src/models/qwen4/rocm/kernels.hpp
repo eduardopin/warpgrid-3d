@@ -225,17 +225,24 @@ void launch_qwen4_qsa_prep_and_compress(
     int compress_ratio, float rope_theta, float eps, hipStream_t stream,
     __hip_bfloat16* snap_tail = nullptr);
 
+// Device aliases of the pinned, authoritative BF16 history for one layer.
+struct Qwen4MappedKV {
+    const __hip_bfloat16* k = nullptr;
+    const __hip_bfloat16* v = nullptr;
+};
+
 // Full Attention + QSA sparse attention + sigmoid(gate)
 // Attends causally to all tokens when total_len <= budget, or to top-(budget/4) QSA groups + tail when > budget
+// With mapped history, only the new token must already be in the device stage.
 void launch_qwen4_sparse_attn(
     const __hip_bfloat16* q, const __hip_bfloat16* gate,
-    const __hip_bfloat16* k_cache, const __hip_bfloat16* v_cache,
+    __hip_bfloat16* k_cache, __hip_bfloat16* v_cache,
     const __hip_bfloat16* idx_q, const __hip_bfloat16* comp_k_cache,
     float* d_group_scores, int32_t* d_selected_groups,
     __hip_bfloat16* out,
     int T, int start_pos, int Hq, int Hkv, int head_dim,
     int idx_heads, int idx_dim, int compress_ratio, int budget,
-    hipStream_t stream);
+    hipStream_t stream, const Qwen4MappedKV* history = nullptr);
 
 // HIP-Graph-safe T>=1 variants reading start_pos from device pointer d_pos
 void launch_qwen4_attn_qk_prep_dpos(
@@ -303,6 +310,22 @@ void launch_qwen4_dense_attn_decode_dpos(
 void launch_dequantize_nvfp4_to_bf16(
     const uint8_t* W_fp4, const uint8_t* W_sc, float global_scale,
     __hip_bfloat16* dst_bf16, int N, int K, hipStream_t stream);
+
+// The source records have the same layout as the disk staging buffer:
+// (weights, block scales) x (gate, up, down), then three FP32 scales.
+// Pass descriptors by value so the host can reuse them immediately.
+struct Qwen4ExpertBatch {
+    static constexpr int capacity = 8;
+    struct Entry { const uint8_t* src; int slot; };
+    Entry entries[capacity];
+};
+struct Qwen4ExpertPool {
+    uint8_t* weights[3];
+    uint8_t* scales[3];
+    float* globals[3];
+};
+void launch_qwen4_expert_gather(Qwen4ExpertBatch batch, int count, Qwen4ExpertPool pool,
+                                size_t weight_bytes, size_t scale_bytes, hipStream_t stream);
 
 // MoE Router: softmax(logits) -> top-K (K=8, E=256), norm_topk_prob=true
 void launch_qwen4_moe_router(

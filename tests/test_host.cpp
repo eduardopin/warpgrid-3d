@@ -513,6 +513,30 @@ static void test_qwen4_rocm_cold_moe_read_batch_and_ram_tier() {
     catch (const std::exception&) { bad_threw = true; }
     EXPECT_TRUE(bad_threw);
     EXPECT_EQ(ram.slot_owner(0), -1);
+
+    // The mapped tier shares published rows with the DMA fallback.
+    std::vector<uint8_t> mapped(3 * lo.aligned_bytes, 0xff);
+    bool rejected = false;
+    try { ram.init(lo, 3, 2, mapped.data()); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    EXPECT_TRUE(rejected);
+    ram.init(lo, 3, 3, mapped.data());
+    EXPECT_EQ(ram.total_bytes(), mapped.size());
+    bad_threw = false;
+    try { (void)ram.ensure_direct(0, bad, ram_hit); }
+    catch (const std::exception&) { bad_threw = true; }
+    EXPECT_TRUE(bad_threw);
+    EXPECT_EQ(ram.slot_owner(0), -1);
+    EXPECT_EQ(ram.ensure_direct(1, slices[1], ram_hit).file_bytes, lo.raw_bytes);
+    EXPECT_TRUE(!ram_hit);
+    EXPECT_EQ(mapped[lo.aligned_bytes + lo.off_gate_w], uint8_t(0x11));
+    EXPECT_EQ(ram.stage_expert(1, slices[1], stage.data(), stage.size(), ram_hit).file_bytes, 0u);
+    EXPECT_TRUE(ram_hit);
+    EXPECT_EQ(std::memcmp(stage.data(), mapped.data() + lo.aligned_bytes, lo.raw_bytes), 0);
+    (void)ram.stage_expert(2, slices[2], stage.data(), stage.size(), ram_hit);
+    EXPECT_TRUE(!ram_hit);
+    EXPECT_EQ(ram.ensure_direct(2, slices[2], ram_hit).file_bytes, 0u);
+    EXPECT_TRUE(ram_hit);
 }
 
 static void test_qwen4_rocm_cold_dma_ring_pipeline_and_recovery() {
@@ -7219,6 +7243,28 @@ static void test_qwen4_memory_plan_for_drafter_dflash2_wins_uncharged() {
     EXPECT_TRUE(boundary_ngram.enable_cold_moe);
     EXPECT_TRUE(qwen4_memory_plans_equal(ink::plan_qwen4_metal_memory_for_drafter(boundary, true), boundary_df2));
     EXPECT_TRUE(qwen4_memory_plans_equal(ink::plan_qwen4_metal_memory_for_drafter(boundary, false), boundary_ngram));
+}
+
+static void test_qwen4_spec_ngram_warning_matches_backend_wiring() {
+    using B = ink::Qwen4SpecNgramBackend;
+    for (B b : {B::Cuda, B::Metal, B::Rocm}) EXPECT_TRUE(ink::qwen4_spec_ngram_warning(false, b) == nullptr);
+    EXPECT_TRUE(ink::qwen4_spec_ngram_warning(true, B::Cuda) == nullptr);
+    EXPECT_TRUE(ink::qwen4_spec_ngram_warning(true, B::Metal) == nullptr);
+    const char* rocm = ink::qwen4_spec_ngram_warning(true, B::Rocm);
+    EXPECT_TRUE(rocm != nullptr);
+    const std::string w = rocm ? rocm : "";
+    EXPECT_TRUE(w.find("ROCm") != std::string::npos);
+    EXPECT_TRUE(w.find("ignoring it") != std::string::npos);
+    EXPECT_TRUE(w.find("Qwen4 CUDA") != std::string::npos);
+    EXPECT_TRUE(w.find("Qwen4 Apple Metal") != std::string::npos);
+    EXPECT_TRUE(w.find("GGUF") != std::string::npos);
+#if defined(WARPGRID_METAL)
+    EXPECT_TRUE(ink::kQwen4SpecNgramBuildBackend == B::Metal);
+#elif defined(WARPGRID_ROCM)
+    EXPECT_TRUE(ink::kQwen4SpecNgramBuildBackend == B::Rocm);
+#else
+    EXPECT_TRUE(ink::kQwen4SpecNgramBuildBackend == B::Cuda);
+#endif
 }
 
 static void test_qwen4_spec_drafter_selection() {
@@ -16785,6 +16831,7 @@ int main() {
     run_test("test_qwen4_memory_plan_spec_ngram_auto_kv_nvme_uses_snapshot_room", test_qwen4_memory_plan_spec_ngram_auto_kv_nvme_uses_snapshot_room);
     run_test("test_qwen4_memory_plan_for_drafter_dflash2_wins_uncharged", test_qwen4_memory_plan_for_drafter_dflash2_wins_uncharged);
     run_test("test_qwen4_spec_drafter_selection", test_qwen4_spec_drafter_selection);
+    run_test("test_qwen4_spec_ngram_warning_matches_backend_wiring", test_qwen4_spec_ngram_warning_matches_backend_wiring);
     run_test("test_qwen4_verify_batch_chunk_packing_uniform_and_ragged", test_qwen4_verify_batch_chunk_packing_uniform_and_ragged);
     run_test("test_qwen4_bf16_gemm_kernel_selection", test_qwen4_bf16_gemm_kernel_selection);
     run_test("test_metal_smallbox_cold_pool_cap", test_metal_smallbox_cold_pool_cap);
@@ -24800,6 +24847,524 @@ int main() {
         EXPECT_EQ(vmp::parse_backend_choice("cpu"), vmp::BackendChoice::Cpu);
         EXPECT_EQ(vmp::parse_backend_choice("auto"), vmp::BackendChoice::Auto);
         EXPECT_EQ(vmp::parse_backend_choice("invalid"), vmp::BackendChoice::Invalid);
+    });
+
+    run_test("Gemma4_SparseMoE_EndToEnd_ColdMoE_And_Template", []() {
+        using namespace ink::gguf;
+        e7::GgufBuilder b;
+        const int D = 64, I = 64, Ie = 32, E = 8, K = 2, V = 64, Hq = 4;
+        b.string("general.architecture", "gemma4");
+        b.string("general.name", "tiny-gemma4-moe");
+        b.u32("gemma4.block_count", 2);
+        b.u32("gemma4.context_length", 128);
+        b.u32("gemma4.embedding_length", D);
+        b.u32("gemma4.feed_forward_length", I);
+        b.u32("gemma4.expert_feed_forward_length", Ie);
+        b.u32("gemma4.expert_count", E);
+        b.u32("gemma4.expert_used_count", K);
+        b.u32("gemma4.attention.head_count", Hq);
+        b.arr_i32("gemma4.attention.head_count_kv", {4, 2});
+        b.u32("gemma4.attention.key_length", 64);
+        b.u32("gemma4.attention.value_length", 64);
+        b.u32("gemma4.attention.key_length_swa", 32);
+        b.u32("gemma4.attention.value_length_swa", 32);
+        b.u32("gemma4.attention.sliding_window", 4);
+        b.arr_i32("gemma4.attention.sliding_window_pattern", {1, 0});
+        b.f32("gemma4.rope.freq_base", 1000000.0f);
+        b.f32("gemma4.rope.freq_base_swa", 10000.0f);
+        b.u32("gemma4.rope.dimension_count", 64);
+        b.u32("gemma4.rope.dimension_count_swa", 32);
+        b.f32("gemma4.attention.layer_norm_rms_epsilon", 1e-6f);
+        b.f32("gemma4.final_logit_softcapping", 30.0f);
+
+        b.string("tokenizer.ggml.model", "gemma4");
+        b.u32("tokenizer.ggml.bos_token_id", 2);
+        b.u32("tokenizer.ggml.eos_token_id", 1);
+        std::vector<std::string> vocab(V);
+        std::vector<int32_t> ttypes(V, 1);
+        vocab[0] = "<pad>"; ttypes[0] = 3;
+        vocab[1] = "<eos>"; ttypes[1] = 3;
+        vocab[2] = "<bos>"; ttypes[2] = 3;
+        vocab[3] = "<|turn>"; ttypes[3] = 3;
+        vocab[4] = "<turn|>"; ttypes[4] = 3;
+        vocab[5] = "<|channel>"; ttypes[5] = 4;
+        vocab[6] = "<channel|>"; ttypes[6] = 4;
+        vocab[7] = "<|think|>"; ttypes[7] = 3;
+        vocab[8] = "<|tool>"; ttypes[8] = 3;
+        vocab[9] = "<tool|>"; ttypes[9] = 3;
+        vocab[10] = "<|tool_call>"; ttypes[10] = 4;
+        vocab[11] = "<tool_call|>"; ttypes[11] = 4;
+        vocab[12] = "<|tool_response>"; ttypes[12] = 4;
+        vocab[13] = "<tool_response|>"; ttypes[13] = 4;
+        vocab[14] = "<|\"|>"; ttypes[14] = 4;
+        vocab[15] = "\n";
+        vocab[16] = "\n\n";
+        vocab[17] = "\xE2\x96\x81";
+        vocab[18] = "thought";
+        vocab[19] = "model";
+        vocab[20] = "user";
+        vocab[21] = "system";
+        vocab[22] = "H";
+        vocab[23] = "i";
+        vocab[24] = "Hi";
+        vocab[25] = "w";
+        vocab[26] = "o";
+        vocab[27] = "r";
+        vocab[28] = "l";
+        vocab[29] = "d";
+        vocab[30] = "\xE2\x96\x81" "w";
+        vocab[31] = "\xE2\x96\x81" "wo";
+        vocab[32] = "\xE2\x96\x81" "wor";
+        vocab[33] = "\xE2\x96\x81" "worl";
+        vocab[34] = "\xE2\x96\x81" "world";
+        vocab[35] = "<0x21>"; ttypes[35] = 6;
+        vocab[36] = "t";
+        vocab[37] = "h";
+        vocab[38] = "u";
+        vocab[39] = "g";
+        vocab[40] = "th";
+        vocab[41] = "tho";
+        vocab[42] = "thou";
+        vocab[43] = "thoug";
+        vocab[44] = "though";
+        for (int i = 45; i < V; ++i) vocab[(size_t)i] = std::string(1, (char)('a' + (i % 26))) + std::to_string(i);
+        b.arr_str("tokenizer.ggml.tokens", vocab);
+        b.arr_i32("tokenizer.ggml.token_type", ttypes);
+        b.arr_str("tokenizer.ggml.merges", {
+            "H i",
+            "\xE2\x96\x81 w",
+            "\xE2\x96\x81w o",
+            "\xE2\x96\x81wo r",
+            "\xE2\x96\x81wor l",
+            "\xE2\x96\x81worl d",
+            "t h",
+            "th o",
+            "tho u",
+            "thou g",
+            "thoug h",
+            "though t"
+        });
+
+        auto mk = [](size_t n, float seed) {
+            std::vector<float> v(n);
+            for (size_t i = 0; i < n; ++i) v[i] = 0.05f * std::sin(seed + 0.13f * (float)i);
+            return v;
+        };
+        auto ones = [](size_t n, float val = 1.0f) { return std::vector<float>(n, val); };
+
+        b.tensor("token_embd.weight", {D, V}, GGML_Q4_0, mk((size_t)D * V, 1.0f));
+        b.tensor("output_norm.weight", {D}, GGML_F32, ones(D, 1.1f));
+        std::vector<float> rfreq(32, 1.0f);
+        for (int i = 8; i < 32; ++i) rfreq[(size_t)i] = 1e30f;
+        b.tensor("rope_freqs.weight", {32}, GGML_F32, rfreq);
+
+        for (int l = 0; l < 2; ++l) {
+            const std::string p = "blk." + std::to_string(l) + ".";
+            const bool swa = (l == 0);
+            const int hd = swa ? 32 : 64;
+            const int hkv = swa ? 4 : 2;
+            const int qd = Hq * hd;
+            const int kvd = hkv * hd;
+            b.tensor(p + "attn_norm.weight", {D}, GGML_F32, ones(D, 1.0f));
+            b.tensor(p + "attn_q.weight", {D, qd}, GGML_Q4_0, mk((size_t)D * qd, 2.0f + l));
+            b.tensor(p + "attn_k.weight", {D, kvd}, GGML_Q4_0, mk((size_t)D * kvd, 3.0f + l));
+            if (swa) {
+                b.tensor(p + "attn_v.weight", {D, kvd}, GGML_Q4_0, mk((size_t)D * kvd, 4.0f + l));
+            }
+            b.tensor(p + "attn_q_norm.weight", {hd}, GGML_F32, ones(hd, 1.0f));
+            b.tensor(p + "attn_k_norm.weight", {hd}, GGML_F32, ones(hd, 1.0f));
+            b.tensor(p + "attn_output.weight", {qd, D}, GGML_Q4_0, mk((size_t)qd * D, 5.0f + l));
+            b.tensor(p + "post_attention_norm.weight", {D}, GGML_F32, ones(D, 1.0f));
+            b.tensor(p + "ffn_norm.weight", {D}, GGML_F32, ones(D, 1.0f));
+            b.tensor(p + "ffn_gate.weight", {D, I}, GGML_Q4_0, mk((size_t)D * I, 6.0f + l));
+            b.tensor(p + "ffn_up.weight", {D, I}, GGML_Q4_0, mk((size_t)D * I, 7.0f + l));
+            b.tensor(p + "ffn_down.weight", {I, D}, GGML_Q4_0, mk((size_t)I * D, 8.0f + l));
+            b.tensor(p + "post_ffw_norm_1.weight", {D}, GGML_F32, ones(D, 1.0f));
+            b.tensor(p + "pre_ffw_norm_2.weight", {D}, GGML_F32, ones(D, 1.0f));
+            b.tensor(p + "ffn_gate_inp.weight", {D, E}, GGML_F32, mk((size_t)D * E, 9.0f + l));
+            b.tensor(p + "ffn_gate_inp.scale", {D}, GGML_F32, ones(D, 2.0f));
+            b.tensor(p + "ffn_gate_up_exps.weight", {D, Ie * 2, E}, GGML_Q4_0, mk((size_t)D * Ie * 2 * E, 10.0f + l));
+            b.tensor(p + "ffn_down_exps.weight", {Ie, D, E}, GGML_Q4_0, mk((size_t)Ie * D * E, 11.0f + l));
+            b.tensor(p + "ffn_down_exps.scale", {E}, GGML_F32, ones(E, 0.98f));
+            b.tensor(p + "post_ffw_norm_2.weight", {D}, GGML_F32, ones(D, 1.0f));
+            b.tensor(p + "post_ffw_norm.weight", {D}, GGML_F32, ones(D, 1.0f));
+            b.tensor(p + "layer_output_scale.weight", {1}, GGML_F32, {0.5f});
+        }
+
+        const std::string path = e7::tmp_path("tiny_gemma4_moe.gguf");
+        e7::write_bytes(path, b.build());
+
+        auto fam = ink::detect_model_family(path);
+        EXPECT_TRUE(fam.family == ink::ModelFamily::LlamaGeneric);
+        EXPECT_TRUE(fam.arch == "gemma4");
+        EXPECT_TRUE(fam.is_moe);
+        EXPECT_TRUE(fam.runnable_generic);
+
+        std::vector<int32_t> prompt = {2, 22, 23, 15, 22, 23};
+        std::vector<float> logits_hot;
+        {
+            ink::GenericTransformerModel m;
+            m.quiet = true;
+            m.kv_type = ink::KvCacheType::Q4;
+            m.load(path, 64, 16, 1);
+            EXPECT_TRUE(m.cfg.is_gemma4);
+            EXPECT_TRUE(m.layers[0].is_swa && m.layers[0].has_v_proj && m.layers[0].head_dim == 32 && m.layers[0].num_kv_heads == 4);
+            EXPECT_TRUE(!m.layers[1].is_swa && !m.layers[1].has_v_proj && m.layers[1].head_dim == 64 && m.layers[1].num_kv_heads == 2);
+            m.forward_and_greedy(prompt.data(), (int)prompt.size(), 0);
+            m.forward_logits(&prompt.back(), 1, (int)prompt.size(), logits_hot);
+            EXPECT_TRUE((int)logits_hot.size() == V);
+            for (int i = 0; i < V; ++i) {
+                EXPECT_TRUE(std::isfinite(logits_hot[(size_t)i]));
+                EXPECT_TRUE(std::fabs(logits_hot[(size_t)i]) <= 30.001f);
+            }
+        }
+
+        for (int cache_mb : {1, 0}) {
+            ink::GenericTransformerModel m;
+            m.quiet = true;
+            m.kv_type = ink::KvCacheType::Q4;
+            m.cold_moe_pct = 50;
+            m.cold_moe_cache_mb = cache_mb;
+            m.load(path, 64, 16, 1);
+            m.forward_and_greedy(prompt.data(), (int)prompt.size(), 0);
+            std::vector<float> logits_cold;
+            m.forward_logits(&prompt.back(), 1, (int)prompt.size(), logits_cold);
+            float max_diff = 0.0f;
+            for (int i = 0; i < V; ++i) max_diff = std::max(max_diff, std::fabs(logits_cold[(size_t)i] - logits_hot[(size_t)i]));
+            EXPECT_TRUE(max_diff < 1e-5f);
+            auto st = m.cold_moe_stats();
+            EXPECT_TRUE(st.cold_experts_total == 8);
+            EXPECT_TRUE(st.hot_experts_total == 8);
+            EXPECT_TRUE(st.cold_bytes_spilled > 0);
+        }
+
+        {
+            ink::gguf::GgufFile g;
+            g.open(path);
+            ink::Tokenizer tok;
+            ink::configure_tokenizer_from_gguf(g, fam, tok, true);
+            EXPECT_TRUE(tok.chat_template == ink::Tokenizer::ChatTemplate::Gemma4);
+            EXPECT_TRUE(tok.eos_id == 4);
+            EXPECT_TRUE(tok.thinking_id == 5);
+            EXPECT_TRUE(tok.thinking_end_id == 6);
+            EXPECT_TRUE(tok.invoke_tool_id == 10);
+            EXPECT_TRUE(tok.tool_call_end_id == 11);
+            EXPECT_TRUE(tok.tool_response_id == 12);
+
+            auto ids = tok.encode("Hi world!\n\n", false);
+            std::string dec;
+            for (int32_t id : ids) dec += tok.decode_token(id, true);
+            EXPECT_TRUE(dec == "Hi world!\n\n");
+
+            std::string fname, fargs;
+            EXPECT_TRUE(tok.parse_tool_call(
+                "call:get_weather{city:<|\"|>Tokyo<|\"|>,days:3,nested:{flag:true,items:[1,<|\"|>a<|\"|>]}}",
+                fname, fargs));
+            EXPECT_TRUE(fname == "get_weather");
+            auto parsed = json::parse(fargs);
+            EXPECT_TRUE(parsed["city"].as_str() == "Tokyo");
+            EXPECT_TRUE(parsed["days"].as_int() == 3);
+            EXPECT_TRUE(parsed["nested"]["flag"].as_bool() == true);
+            EXPECT_TRUE(parsed["nested"]["items"].arr.size() == 2);
+
+            auto req_think = json::parse(R"({
+                "messages": [
+                    {"role": "system", "content": "Be concise."},
+                    {"role": "user", "content": "Hi"},
+                    {"role": "assistant", "tool_calls": [{"id": "c1", "function": {"name": "get_weather", "arguments": "{\"city\":\"Tokyo\"}"}}]},
+                    {"role": "tool", "tool_call_id": "c1", "content": "{\"temp\":22}"}
+                ],
+                "tools": [{"type": "function", "function": {"name": "get_weather", "description": "Weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}]
+            })");
+            auto prompt_ids = tok.encode_chat(req_think);
+            EXPECT_TRUE(!prompt_ids.empty() && prompt_ids[0] == 2);
+            EXPECT_TRUE(tok.prompt_opens_thinking(prompt_ids));
+        }
+
+        std::remove(path.c_str());
+    });
+    run_test("gguf_q2_k_dequant_and_dot", [] {
+        EXPECT_TRUE(ink::gguf::type_supported_compute(ink::gguf::GGML_Q2_K));
+        EXPECT_EQ(ink::gguf::row_bytes(ink::gguf::GGML_Q2_K, 512), 168u);
+        std::vector<uint8_t> raw(168, 0);
+        for (int blk = 0; blk < 2; ++blk) {
+            uint8_t* b = raw.data() + blk * 84;
+            for (int i = 0; i < 16; ++i) b[i] = static_cast<uint8_t>(((i % 7) << 4) | ((i + 3) & 0xF));
+            for (int i = 0; i < 64; ++i) b[16 + i] = static_cast<uint8_t>((i * 37 + blk * 19) & 0xFF);
+            const uint16_t hd = ink::gguf::f32_to_fp16(blk == 0 ? 0.125f : 0.25f);
+            const uint16_t hdm = ink::gguf::f32_to_fp16(blk == 0 ? 0.0625f : 0.03125f);
+            std::memcpy(b + 80, &hd, 2);
+            std::memcpy(b + 82, &hdm, 2);
+        }
+        std::vector<float> deq(512, 0.0f), x(512, 0.0f);
+        ink::gguf::dequant_row(ink::gguf::GGML_Q2_K, raw.data(), deq.data(), 512);
+        double ref = 0.0;
+        for (int i = 0; i < 512; ++i) {
+            x[(size_t)i] = std::sin(0.13 * (double)i) * 0.5f;
+            ref += (double)deq[(size_t)i] * (double)x[(size_t)i];
+        }
+        const float got = ink::gguf::vec_dot(ink::gguf::GGML_Q2_K, raw.data(), x.data(), 512);
+        EXPECT_TRUE(std::fabs((double)got - ref) < 1e-3);
+    });
+    run_test("exact_decoder_suffix_prefill_and_min_valid_swa", []() {
+        constexpr int kMinSuffix = 128 + 20 * 127;
+        EXPECT_EQ(kMinSuffix, 2668);
+
+        auto p4k = ink::plan_exact_decoder_suffix_chunk(0, 4096, 4096, 0, kMinSuffix, 0, true, 64);
+        EXPECT_EQ(p4k.chunk_len, 4096);
+        EXPECT_TRUE(!p4k.encoder_only);
+        EXPECT_EQ(p4k.suffix_origin, 0);
+
+        int pos = 0, so = 0, enc_chunks = 0, full_chunks = 0;
+        while (pos < 65536) {
+            auto sp = ink::plan_exact_decoder_suffix_chunk(pos, 4096, 65536, 0, kMinSuffix, so, true, 64);
+            if (sp.encoder_only) {
+                ++enc_chunks;
+                so = sp.suffix_origin;
+            } else {
+                ++full_chunks;
+                EXPECT_EQ(sp.suffix_origin, 61440);
+                EXPECT_TRUE(65536 - pos >= kMinSuffix);
+            }
+            pos += sp.chunk_len;
+        }
+        EXPECT_EQ(enc_chunks, 15);
+        EXPECT_EQ(full_chunks, 1);
+
+        pos = 0; so = 0; enc_chunks = 0; full_chunks = 0;
+        while (pos < 62000) {
+            auto sp = ink::plan_exact_decoder_suffix_chunk(pos, 4096, 62000, 0, kMinSuffix, so, true, 64);
+            if (sp.encoder_only) {
+                ++enc_chunks;
+                so = sp.suffix_origin;
+            } else {
+                ++full_chunks;
+                EXPECT_EQ(sp.suffix_origin, 59328);
+                EXPECT_EQ(sp.chunk_len, 62000 - 59328);
+                EXPECT_TRUE(sp.chunk_len >= kMinSuffix);
+            }
+            pos += sp.chunk_len;
+        }
+        EXPECT_EQ(enc_chunks, 15);
+        EXPECT_EQ(full_chunks, 1);
+
+        auto cp_pre = ink::plan_exact_decoder_suffix_chunk(28672, 4096, 65536, 32768, kMinSuffix, 28672, true, 64);
+        EXPECT_EQ(cp_pre.chunk_len, 4096);
+        EXPECT_TRUE(!cp_pre.encoder_only);
+        EXPECT_EQ(cp_pre.suffix_origin, 28672);
+
+        auto dis = ink::plan_exact_decoder_suffix_chunk(0, 4096, 65536, 0, 0, 0, true, 64);
+        EXPECT_EQ(dis.chunk_len, 4096);
+        EXPECT_TRUE(!dis.encoder_only);
+
+        ink::SlotPrefixCache ipc;
+        ipc.init(2, 0, 128, 64, 128);
+        std::vector<int32_t> p1(115200, 7);
+        ipc.on_admit(0, 0);
+        ipc.record_tokens(0, 0, p1.data(), (int)p1.size());
+        int exact_swa_114k = ink::exact_decoder_suffix_min_valid_swa(110592, kMinSuffix, 128);
+        EXPECT_EQ(exact_swa_114k, 113132);
+        ipc.set_min_valid_swa(0, exact_swa_114k);
+        EXPECT_EQ(ipc.slot_min_valid_swa(0), exact_swa_114k);
+        EXPECT_TRUE(ipc.slot_swa_complete(0));
+
+        std::vector<int32_t> p_delta = p1;
+        p_delta.resize(115888, 9);
+        bool ds_reuse = false;
+        int hit_delta = ipc.compute_hit(0, p_delta, true, true, 115200, &ds_reuse);
+        EXPECT_EQ(hit_delta, 115200);
+        EXPECT_TRUE(ds_reuse);
+
+        std::vector<int32_t> p_warmup_fork(112000, 7);
+        for (size_t i = 111232; i < p_warmup_fork.size(); ++i) p_warmup_fork[i] = 11;
+        int hit_warmup = ipc.compute_hit(0, p_warmup_fork, true, true, 115200, &ds_reuse);
+        EXPECT_EQ(hit_warmup, 0);
+        EXPECT_TRUE(!ds_reuse);
+
+        std::vector<int32_t> p_exact_fork(114000, 7);
+        for (size_t i = 113280; i < p_exact_fork.size(); ++i) p_exact_fork[i] = 12;
+        int hit_exact = ipc.compute_hit(0, p_exact_fork, false, false, 0, &ds_reuse);
+        EXPECT_EQ(hit_exact, 113280);
+
+        std::vector<int32_t> p_fork(65000, 7);
+        for (size_t i = 60000; i < p_fork.size(); ++i) p_fork[i] = 13;
+        int hit_fork = ipc.compute_hit(0, p_fork, true, true, 115200, &ds_reuse);
+        EXPECT_EQ(hit_fork, 0);
+        EXPECT_TRUE(!ds_reuse);
+
+        std::vector<int32_t> p_cancelled(4096, 5);
+        ipc.on_admit(1, 0);
+        ipc.record_tokens(1, 0, p_cancelled.data(), (int)p_cancelled.size());
+        ipc.set_min_valid_swa(1, ink::exact_decoder_suffix_min_valid_swa(4096, kMinSuffix, 128));
+        EXPECT_TRUE(!ipc.slot_swa_complete(1));
+        std::vector<int32_t> p_cancel_cont = p_cancelled;
+        p_cancel_cont.resize(4224, 6);
+        EXPECT_EQ(ipc.compute_hit(1, p_cancel_cont, false, false, 0, &ds_reuse), 0);
+    });
+    run_test("json_schema_root_bounds_leading_whitespace", []() {
+        ink::Tokenizer tok;
+        std::vector<std::string> vocab = {
+            "<eos>", "<think>", "</think>", "{", "}", "\"capital\"", ":", "\"Paris\"",
+            "\n", " ", "\t", "\n\n", "\n{"
+        };
+        std::vector<int32_t> ttypes(vocab.size(), 1);
+        ttypes[0] = 3; ttypes[1] = 3; ttypes[2] = 3;
+        tok.load_from_vectors(vocab, {}, ttypes, 0, 0, ink::ChatFormat::DeepSeek);
+        tok.think_end_id = 2;
+
+        ink::JsonSchemaVocabIndex vidx;
+        vidx.build(tok);
+        EXPECT_TRUE(vidx.ready());
+
+        std::string err;
+        auto schema = ink::JsonSchemaMatcher::compile_schema(json::parse(
+            "{\"type\":\"object\",\"properties\":{\"capital\":{\"type\":\"string\"}},\"required\":[\"capital\"],\"additionalProperties\":false}"),
+            err);
+        EXPECT_TRUE(schema != nullptr);
+
+        ink::JsonSchemaMatcher m(schema, &vidx, false, -1);
+        std::vector<float> logits(vocab.size(), 0.0f);
+        m.apply_mask(logits.data(), (int)logits.size());
+        EXPECT_TRUE(logits[3] == 0.0f);
+        EXPECT_TRUE(logits[8] == 0.0f);
+        EXPECT_TRUE(logits[11] == 0.0f);
+
+        m.on_token(11);
+        std::fill(logits.begin(), logits.end(), 0.0f);
+        m.apply_mask(logits.data(), (int)logits.size());
+        EXPECT_TRUE(logits[3] == 0.0f);
+        EXPECT_TRUE(logits[8] < -1e20f);
+        EXPECT_TRUE(logits[9] < -1e20f);
+        EXPECT_TRUE(logits[10] < -1e20f);
+        EXPECT_TRUE(logits[11] < -1e20f);
+        EXPECT_TRUE(logits[12] < -1e20f);
+
+        m.on_token(3);
+        std::fill(logits.begin(), logits.end(), 0.0f);
+        m.apply_mask(logits.data(), (int)logits.size());
+        EXPECT_TRUE(logits[5] == 0.0f);
+        EXPECT_TRUE(logits[8] == 0.0f);
+        EXPECT_TRUE(logits[9] == 0.0f);
+    });
+    run_test("deepseek_server_dsml_unoffered_tool_guard", []() {
+        struct MockDsToolBackend : public ink::ModelBackend {
+            std::vector<int32_t> script;
+            std::atomic<size_t> idx{0};
+            int32_t tok_eos = 129;
+
+            MockDsToolBackend() {
+                max_slots = 2;
+                max_seq_len = 2048;
+                max_batch_tokens = 256;
+                num_kv_blocks = 64;
+                num_snapshots = 0;
+            }
+            std::string arch_name() const override { return "deepseek41"; }
+            void load(const std::string&, int, int, int) override {}
+            void reset_cache(int) override {}
+            int32_t forward_and_greedy(const int32_t*, int, int, int) override {
+                idx.store(0, std::memory_order_relaxed);
+                return next_tok();
+            }
+            int32_t next_tok() {
+                size_t i = idx.fetch_add(1, std::memory_order_relaxed);
+                return (i < script.size()) ? script[i] : tok_eos;
+            }
+            void forward_batch_decode_greedy(const int32_t*, const int32_t*, const int32_t*,
+                                             int B, int32_t* h_out_tokens) override {
+                for (int b = 0; b < B; ++b) h_out_tokens[b] = next_tok();
+            }
+            void forward_logits(const int32_t*, int, int, std::vector<float>& h_logits, int) override {
+                h_logits.assign(256, -10.0f);
+                h_logits[(size_t)next_tok()] = 10.0f;
+            }
+        };
+
+        auto* tok = new ink::Tokenizer();
+        std::vector<std::string> vocab;
+        std::vector<int32_t> token_types;
+        for (int c = 0; c < 128; ++c) {
+            vocab.push_back(std::string(1, (char)c));
+            token_types.push_back(1);
+        }
+        const int32_t tok_bos = (int32_t)vocab.size();
+        vocab.push_back("<｜begin▁of▁sentence｜>"); token_types.push_back(3);
+        const int32_t tok_eos = (int32_t)vocab.size();
+        vocab.push_back("<｜end▁of▁sentence｜>"); token_types.push_back(3);
+        vocab.push_back("<｜System｜>"); token_types.push_back(3);
+        vocab.push_back("<｜User｜>"); token_types.push_back(3);
+        vocab.push_back("<｜Assistant｜>"); token_types.push_back(3);
+        vocab.push_back("<think>"); token_types.push_back(3);
+        const int32_t tok_think_end = (int32_t)vocab.size();
+        vocab.push_back("</think>"); token_types.push_back(3);
+        const int32_t tok_dsml_open = (int32_t)vocab.size();
+        vocab.push_back("<｜DSML｜ calls>"); token_types.push_back(1);
+        const int32_t tok_dsml_close = (int32_t)vocab.size();
+        vocab.push_back("</｜DSML｜ calls>"); token_types.push_back(1);
+        const int32_t tok_inv_img = (int32_t)vocab.size();
+        vocab.push_back("<｜DSML｜ invoke name=\"img_gen\"><｜DSML｜ parameter name=\"p\" string=\"true\">cat</｜DSML｜ parameter></｜DSML｜ invoke>"); token_types.push_back(1);
+        const int32_t tok_inv_wx = (int32_t)vocab.size();
+        vocab.push_back("<｜DSML｜ invoke name=\"get_weather\"><｜DSML｜ parameter name=\"city\" string=\"true\">Paris</｜DSML｜ parameter></｜DSML｜ invoke>"); token_types.push_back(1);
+        tok->load_from_vectors(vocab, {}, token_types, tok_bos, tok_eos, ink::ChatFormat::DeepSeek);
+        tok->think_start_id = tok->find_special_or_vocab("<think>", -1);
+        tok->think_end_id = tok_think_end;
+
+        auto* model = new MockDsToolBackend();
+        model->tok_eos = tok_eos;
+        int port = cov::start_server<MockDsToolBackend>([&](int p) {
+            return new ink::DeepSeekOpenAIServer(*model, *tok, "ds-tool-guard", p);
+        });
+        EXPECT_TRUE(port > 0);
+
+        model->script = {tok_think_end, tok_dsml_open, tok_inv_img, tok_dsml_close, tok_eos};
+        auto r_no_tools = cov::http_req(port, "POST", "/v1/chat/completions",
+                                        cov::chat_body("draw a cat", "\"temperature\":0,\"max_tokens\":16"));
+        EXPECT_EQ(r_no_tools.status, 200);
+        auto j_no_tools = json::parse(r_no_tools.body);
+        EXPECT_EQ(j_no_tools["choices"].arr[0]["finish_reason"].as_str(), std::string("stop"));
+        EXPECT_TRUE(!j_no_tools["choices"].arr[0]["message"].contains("tool_calls"));
+
+        const std::string with_wx_tool =
+            "\"temperature\":0,\"max_tokens\":16,\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"parameters\":{\"type\":\"object\"}}}]";
+        model->script = {tok_think_end, tok_dsml_open, tok_inv_img, tok_inv_wx, tok_dsml_close, tok_eos};
+        auto r_filtered = cov::http_req(port, "POST", "/v1/chat/completions",
+                                        cov::chat_body("weather in Paris", with_wx_tool));
+        EXPECT_EQ(r_filtered.status, 200);
+        auto j_filtered = json::parse(r_filtered.body);
+        EXPECT_EQ(j_filtered["choices"].arr[0]["finish_reason"].as_str(), std::string("tool_calls"));
+        const auto& tcs = j_filtered["choices"].arr[0]["message"]["tool_calls"];
+        EXPECT_EQ((int)tcs.arr.size(), 1);
+        EXPECT_EQ(tcs.arr[0]["function"]["name"].as_str(), std::string("get_weather"));
+    });
+    run_test("deepseek_engram_hash_blocks_image_tokens", []() {
+        ink::DeepSeekConfig cfg;
+        cfg.has_vision = true;
+        cfg.image_token_id = 5;
+        cfg.engram_pad_id = 2;
+        cfg.ple_ngram_size = 3;
+        cfg.ple_heads_per_ngram = 2;
+        cfg.ple_n_heads = 4;
+        cfg.ple_layer_multipliers = {11ULL, 23ULL, 37ULL};
+        cfg.ple_head_vocab_sizes = {101u, 103u, 107u, 109u};
+        cfg.ple_head_offsets = {0u, 101u, 204u, 311u};
+        cfg.engram_token_map = {10u, 20u, 30u, 40u, 50u, 60u, 70u};
+
+        std::vector<int32_t> hist_img = {3, 5, 5, 4};
+        std::vector<int32_t> hist_pad = {2, 2, 2, 4};
+        int32_t rows_img[4] = {}, rows_pad[4] = {};
+        cfg.engram_hash_token(0, hist_img, 3, rows_img);
+        cfg.engram_hash_token(0, hist_pad, 3, rows_pad);
+        for (int h = 0; h < 4; ++h) {
+            EXPECT_EQ(rows_img[h], rows_pad[h]);
+        }
+
+        int32_t rows_on_img[4] = {}, rows_all_pad[4] = {};
+        std::vector<int32_t> hist_all_pad = {2, 2, 2, 2};
+        cfg.engram_hash_token(0, hist_img, 2, rows_on_img);
+        cfg.engram_hash_token(0, hist_all_pad, 2, rows_all_pad);
+        for (int h = 0; h < 4; ++h) {
+            EXPECT_EQ(rows_on_img[h], rows_all_pad[h]);
+        }
     });
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;

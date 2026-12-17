@@ -119,14 +119,14 @@ void launch_mqa_flash_mma_prefill(const float* q, const uint16_t* kv_cache, cons
                                   uint32_t sliding_window, uint32_t n_comp_sel, float scale, cudaStream_t stream,
                                   uint32_t n_rot = 0u, float freq_base = 10000.0f,
                                   const uint16_t* wo_a_suh = nullptr, uint16_t* out_xh_f16 = nullptr,
-                                  uint32_t kv_ring_cap = 0u);
+                                  uint32_t kv_ring_cap = 0u, uint32_t swa_min_pos = 0u);
 
 void launch_mqa_sink_attn(const float* q, const uint16_t* kv_cache, const float* sinks, float* out,
                           uint32_t T, uint32_t start_pos, uint32_t n_heads, uint32_t head_dim,
                           uint32_t sliding_window, float scale, cudaStream_t stream,
                           uint32_t n_rot = 0u, float freq_base = 10000.0f,
                           const uint16_t* wo_a_suh = nullptr, uint16_t* out_xh_f16 = nullptr,
-                          uint32_t kv_ring_cap = 0u);
+                          uint32_t kv_ring_cap = 0u, uint32_t swa_min_pos = 0u);
 
 void launch_mqa_sink_comp_attn(const float* q, const uint16_t* kv_cache, const uint16_t* comp_kv,
                                const int32_t* topk_sel, const float* sinks, float* out,
@@ -134,7 +134,7 @@ void launch_mqa_sink_comp_attn(const float* q, const uint16_t* kv_cache, const u
                                uint32_t sliding_window, uint32_t n_comp_sel, float scale, cudaStream_t stream,
                                uint32_t n_rot = 0u, float freq_base = 10000.0f,
                                const uint16_t* wo_a_suh = nullptr, uint16_t* out_xh_f16 = nullptr,
-                               uint32_t kv_ring_cap = 0u);
+                               uint32_t kv_ring_cap = 0u, uint32_t swa_min_pos = 0u);
 
 void launch_kv_write_f16(const float* src, uint16_t* kv_cache_slot, uint32_t T, uint32_t start_pos,
                          uint32_t head_dim, cudaStream_t stream, uint32_t ring_cap = 0u,
@@ -144,7 +144,8 @@ void launch_router_sqrtsoftplus_topk(const float* logits, const float* bias,
                                      int32_t* out_ids, float* out_w,
                                      uint32_t T, uint32_t E, uint32_t top_k,
                                      uint32_t has_bias, float route_scale, cudaStream_t stream,
-                                     float router_top_p = 1.0f, uint32_t router_min_k = 0u);
+                                     float router_top_p = 1.0f, uint32_t router_min_k = 0u,
+                                     const uint8_t* image_mask = nullptr, const float* bias_vl = nullptr);
 
 void launch_swiglu(const float* gate, const float* up, float* out, uint32_t n, float clamp_val, cudaStream_t stream);
 
@@ -308,6 +309,7 @@ void launch_dspark_mqa_sink_attn_batched(const float* q, const float* kv_ring_ba
                                          uint32_t n_swa, float scale, cudaStream_t stream);
 
 void launch_f32_to_bf16(const float* src, uint16_t* dst, size_t n, cudaStream_t stream);
+void launch_copy_u4(const void* src, void* dst, size_t n_bytes, cudaStream_t stream);
 void launch_bf16_to_f32(const uint16_t* src, float* dst, size_t n, cudaStream_t stream);
 void launch_rdma_pack_bf16_signal(const float* src, uint16_t* send_arena,
                                   uint32_t elems, uint32_t slot_elems, uint32_t slot_mask,
@@ -430,7 +432,8 @@ void launch_mqa_sink_attn_fp8(const float* q, const uint8_t* kv_cache, const flo
                               uint32_t sliding_window, float scale, cudaStream_t stream,
                               uint32_t n_rot = 0u, float freq_base = 0.0f,
                               const uint16_t* wo_a_suh = nullptr, uint16_t* out_xh_f16 = nullptr,
-                              uint32_t kv_ring_cap = 0u);
+                              uint32_t kv_ring_cap = 0u, bool q_is_bf16 = false,
+                              uint32_t swa_min_pos = 0u);
 void launch_mqa_sink_comp_attn_fp8(const float* q, const uint8_t* kv_cache, const float* kv_scales,
                                    const uint8_t* comp_kv, const float* comp_scales,
                                    const int32_t* topk_sel, const float* sinks, float* out,
@@ -438,7 +441,8 @@ void launch_mqa_sink_comp_attn_fp8(const float* q, const uint8_t* kv_cache, cons
                                    uint32_t sliding_window, uint32_t n_comp_sel, float scale, cudaStream_t stream,
                                    uint32_t n_rot = 0u, float freq_base = 0.0f,
                                    const uint16_t* wo_a_suh = nullptr, uint16_t* out_xh_f16 = nullptr,
-                                   uint32_t kv_ring_cap = 0u);
+                                   uint32_t kv_ring_cap = 0u, bool q_is_bf16 = false,
+                                   uint32_t swa_min_pos = 0u);
 void launch_mqa_sink_attn_dpos_fp8(const float* q, const uint8_t* kv_cache_base, const float* kv_scales_base,
                                    const uint8_t* comp_kv_base, const float* comp_scales_base,
                                    const int32_t* topk_sel, const float* sinks, float* out,

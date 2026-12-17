@@ -17,6 +17,7 @@
 #include <random>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 namespace ink {
@@ -105,6 +106,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
         int generated = 0;
         int32_t last_tok = 0;
         bool dspark_ready = false;
+        int decoder_suffix_origin = 0;
         int dyn_k = 3;
         float spec_ema = 2.5f;
         std::atomic<int> spec_steps{0};
@@ -222,7 +224,10 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                     if (victim_idx >= 0) {
                         auto victim = active[(size_t)victim_idx];
                         int vsid = victim->slot_id;
-                        if (ssd_cache_ != nullptr && ssd_cache_->enabled() && model_.supports_slot_state_spill() &&
+                        int min_suf = model_.exact_decoder_suffix_min_rows();
+                        bool dec_ok = (victim->decoder_suffix_origin <= 0) ||
+                                      (victim->pos >= victim->decoder_suffix_origin + min_suf);
+                        if (dec_ok && ssd_cache_ != nullptr && ssd_cache_->enabled() && model_.supports_slot_state_spill() &&
                             victim->pos >= 1024 && victim->pos <= (int)victim->prompt_ids.size()) {
                             std::vector<int32_t> vtoks(victim->prompt_ids.begin(), victim->prompt_ids.begin() + victim->pos);
                             if (!ssd_cache_->has_exact_snapshot(vtoks)) {
@@ -249,6 +254,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                         victim->prefill_initialized = false;
                         victim->prefill_done = false;
                         victim->dspark_ready = false;
+                        victim->decoder_suffix_origin = 0;
                         active.erase(active.begin() + victim_idx);
                         if (out_preempted) *out_preempted = true;
                         {
@@ -449,12 +455,19 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                     (mw - valid_len) > (slot_pc_info.kv_ring_cap - slot_pc_info.sliding_window)) {
                     return;
                 }
+                if (!slot_pc.slot_swa_complete(sid, valid_len)) {
+                    return;
+                }
                 try_spill_slot_tokens(sid, toks, sync);
                 return;
             }
+            int min_suf = model_.exact_decoder_suffix_min_rows();
             for (const auto& ar : active) {
                 if (ar && ar->slot_id == sid && ar->pos >= kSsdMinSpillTokens &&
                     ar->pos <= (int)ar->prompt_ids.size()) {
+                    if (ar->decoder_suffix_origin > 0 && ar->pos < ar->decoder_suffix_origin + min_suf) {
+                        return;
+                    }
                     std::vector<int32_t> toks(ar->prompt_ids.begin(), ar->prompt_ids.begin() + ar->pos);
                     try_spill_slot_tokens(sid, toks, sync);
                     return;
@@ -879,6 +892,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                         r->prefill_initialized = false;
                         r->prefill_done = false;
                         r->dspark_ready = false;
+                        r->decoder_suffix_origin = 0;
                         auto deferred = active[cur_idx];
                         active.erase(active.begin() + (ptrdiff_t)cur_idx);
                         {
@@ -1081,15 +1095,20 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                 }
 
                 int p = r->pos;
-                int n = std::min(chunk, plen - p);
-                if (r->cp_shared > 0 && p < r->cp_shared && p + n > r->cp_shared) {
-                    n = r->cp_shared - p;
-                } else if (r->cp_end > 0 && p < r->cp_end && p + n > r->cp_end) {
-                    n = r->cp_end - p;
-                } else if (r->cp_ssd > 0 && p < r->cp_ssd && p + n > r->cp_ssd) {
-                    n = r->cp_ssd - p;
-                }
+                int next_cp = 0;
+                auto consider_cp = [&](int cp) {
+                    if (cp > p && (next_cp == 0 || cp < next_cp)) next_cp = cp;
+                };
+                consider_cp(r->cp_shared);
+                consider_cp(r->cp_end);
+                consider_cp(r->cp_ssd);
+                ExactDecoderSuffixPlan splan = plan_exact_decoder_suffix_chunk(
+                    p, chunk, plen, next_cp, model_.exact_decoder_suffix_min_rows(),
+                    r->decoder_suffix_origin, true, kKvBlockSize);
+                int n = splan.chunk_len;
+                bool encoder_only = splan.encoder_only;
                 bool last = (p + n == plen);
+                model_.set_prefill_decoder_suffix(encoder_only, encoder_only ? 0 : splan.suffix_origin);
                 int32_t first_tok = 0;
                 if (last && (r->temperature > 0.0f || r->grammar_constraining())) {
                     model_.forward_logits(r->prompt_ids.data() + p, n, p, logits, r->slot_id);
@@ -1101,6 +1120,9 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                     first_tok = model_.forward_and_greedy(r->prompt_ids.data() + p, n, p, r->slot_id);
                 }
                 ran_prefill_work = true;
+                if (encoder_only) {
+                    r->decoder_suffix_origin = splan.suffix_origin;
+                }
                 if (last) {
                     r->prefill_done = true;
                     r->last_tok = first_tok;
@@ -1112,7 +1134,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                     }
                 }
                 bool finished_on_first = (last && (first_tok == tok_.eos_id || r->generated >= r->max_tokens));
-                if (r->can_commit_ds && !finished_on_first) {
+                if (r->can_commit_ds && !encoder_only && !finished_on_first) {
                     model_.commit_dspark_context(n, p, r->slot_id);
                     slot_dspark_written[r->slot_id] = p + n;
                     slot_dspark_valid[r->slot_id] = true;
@@ -1122,6 +1144,11 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                 }
                 if (slot_pc_info.enabled && r->images.empty()) {
                     slot_pc.record_tokens(r->slot_id, p, r->prompt_ids.data() + p, n);
+                    if (encoder_only) {
+                        int exact_swa = exact_decoder_suffix_min_valid_swa(
+                            splan.suffix_origin, model_.exact_decoder_suffix_min_rows(), slot_pc_info.sliding_window);
+                        slot_pc.set_min_valid_swa(r->slot_id, exact_swa);
+                    }
                 }
                 p += n;
                 r->pos = p;
@@ -2216,11 +2243,28 @@ class DeepSeekOpenAIServer : public HttpServerBase {
             tool_calls.push_back(std::move(tc));
         };
 
+        std::unordered_set<std::string> offered_tools;
+        if (req.contains("tools") && req["tools"].is_array()) {
+            for (const auto& t : req["tools"].arr) {
+                if (!t.is_object()) continue;
+                const auto& fn = (t.contains("function") && t["function"].is_object()) ? t["function"] : t;
+                if (fn.contains("name") && fn["name"].is_string()) {
+                    const std::string tname = fn["name"].as_str();
+                    if (!tname.empty()) offered_tools.insert(tname);
+                }
+            }
+        }
+        bool tool_choice_none = req.contains("tool_choice") && req["tool_choice"].is_string() &&
+                                req["tool_choice"].as_str() == "none";
+        const bool allow_dsml_tools = !offered_tools.empty() && !tool_choice_none;
+
         auto finish_dsml_buf = [&]() {
             if (tool_buf.empty()) return;
             auto parsed = Tokenizer::parse_deepseek_dsml_calls(tool_buf);
             for (const auto& kv : parsed) {
-                emit_tool_call(kv.first, kv.second);
+                if (allow_dsml_tools && offered_tools.count(kv.first) > 0) {
+                    emit_tool_call(kv.first, kv.second);
+                }
             }
             tool_buf.clear();
         };
@@ -2314,6 +2358,10 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                                 if (!after.empty()) dsml_pending += after;
                                 break;
                             }
+                        }
+                    } else if (!allow_dsml_tools) {
+                        if (!stop_triggered) {
+                            client_ok = emit_content_with_stop(piece);
                         }
                     } else {
                         dsml_pending += piece;
