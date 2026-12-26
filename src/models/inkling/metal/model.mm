@@ -1,7 +1,12 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <TargetConditionals.h>
+#if TARGET_OS_IOS
+#include <os/proc.h>
+#endif
 #include <dispatch/dispatch.h>
 #include "models/inkling/metal/model.hpp"
+#include "dflash2/config.hpp"
 #include "metal/metal_smallbox.hpp"
 #include "telemetry.hpp"
 #include "prefix_cache.hpp"
@@ -4907,7 +4912,7 @@ struct Inkling2Model::Impl {
     }
 
     void run_dflash2_draft(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id,
-                           DraftTokenDist* h_out_q = nullptr) {
+                           const DFlash2SelectParams* sel_params = nullptr, DraftTokenDist* h_out_q = nullptr) {
         int nd = std::max(1, std::min(df2_block - 1, num_draft));
         uint32_t B = (uint32_t)(nd + 1);
         uint32_t D = (uint32_t)df2_hidden;
@@ -5085,45 +5090,12 @@ struct Inkling2Model::Impl {
         if (df2_sel_rank <= 0) {
             throw std::runtime_error("draft_tokens: invalid df2_sel_rank");
         }
-        if (df2_sel_pv.size() < static_cast<size_t>(df2_sel_rank)) {
-            df2_sel_pv.resize(static_cast<size_t>(df2_sel_rank));
-        }
-        float* pv = df2_sel_pv.data();
-        int32_t pred = anchor_tok;
-        for (int pos = 0; pos < nd; ++pos) {
-            const uint16_t* pr = pred_cb + (size_t)pred * (size_t)df2_sel_rank;
-            const uint16_t* hr = h_sel + (size_t)pos * (size_t)df2_sel_rank;
-            for (int r = 0; r < df2_sel_rank; ++r) {
-                pv[r] = bf16_bits_to_f32(pr[r]) * bf16_bits_to_f32(hr[r]);
-            }
-            float scs[16];
-            float best_s = -1e30f;
-            int32_t first_idx = top_i[pos * 16];
-            int32_t best_tok = (df2_hot_vocab_size > 0) ? df2_hot_map[first_idx] : first_idx;
-            for (int k = 0; k < 16; ++k) {
-                int32_t raw_id = top_i[pos * 16 + k];
-                int32_t cid = (df2_hot_vocab_size > 0) ? df2_hot_map[raw_id] : raw_id;
-                const uint16_t* sr = succ_cb + (size_t)cid * (size_t)df2_sel_rank;
-                float corr = 0.0f;
-                for (int r = 0; r < df2_sel_rank; ++r) {
-                    corr += pv[r] * bf16_bits_to_f32(sr[r]);
-                }
-                float sc = top_v[pos * 16 + k] + corr;
-                scs[k] = sc;
-                if (sc > best_s) {
-                    best_s = sc;
-                    best_tok = cid;
-                }
-            }
-            h_out_drafts[pos] = best_tok;
-            if (h_out_q) {
-                h_out_q[pos].count = 1;
-                h_out_q[pos].ids[0] = best_tok;
-                h_out_q[pos].probs[0] = 1.0f;
-                h_out_q[pos].pre_conf = compute_topk_pre_conf(scs, 16, best_s);
-            }
-            pred = best_tok;
-        }
+        dflash2_select_path_hot_host(
+            anchor_tok, top_v, top_i,
+            df2_hot_vocab_size > 0 ? df2_hot_map.data() : nullptr, df2_hot_vocab_size,
+            h_sel, pred_cb, succ_cb,
+            nd, num_draft, df2_sel_rank, 16,
+            h_out_drafts, h_out_q, &df2_sel_pv, sel_params);
     }
 };
 
@@ -5149,7 +5121,14 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
 
         impl_->device = MTLCreateSystemDefaultDevice();
         if (!impl_->device) throw std::runtime_error("No Apple Metal device available");
-        impl_->gpu_ws_gib = (double)impl_->device.recommendedMaxWorkingSetSize / (1024.0 * 1024.0 * 1024.0);
+        uint64_t ws_bytes = (uint64_t)impl_->device.recommendedMaxWorkingSetSize;
+#if TARGET_OS_IOS
+        const uint64_t jetsam_avail = static_cast<uint64_t>(os_proc_available_memory());
+        if (jetsam_avail > 0) {
+            ws_bytes = (ws_bytes > 0) ? std::min<uint64_t>(ws_bytes, jetsam_avail) : jetsam_avail;
+        }
+#endif
+        impl_->gpu_ws_gib = (double)ws_bytes / (1024.0 * 1024.0 * 1024.0);
         impl_->gpu_max_tg = (uint32_t)impl_->device.maxThreadsPerThreadgroup.width;
         impl_->gpu_is_apple9 = [impl_->device supportsFamily:MTLGPUFamilyApple9];
         impl_->gpu_low_mem = low_mem || (impl_->gpu_ws_gib <= 24.0);
@@ -5939,7 +5918,7 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
             }
             [blit endEncoding];
             impl_->commit_and_wait(qcb);
-            if (impl_->gpu_low_mem || impl_->device.recommendedMaxWorkingSetSize < (24ULL << 30)) {
+            if (impl_->gpu_low_mem || impl_->gpu_ws_gib < 24.0) {
                 for (int i = 0; i < cfg.num_hidden_layers; ++i) {
                     impl_->layers[i].w_qrgs = nil;
                     impl_->layers[i].w_kv = nil;
@@ -6894,10 +6873,11 @@ int Inkling2Model::max_dspark_slots() const {
 }
 
 void Inkling2Model::draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id,
-                                 const DFlash2SelectParams*, DraftTokenDist* h_out_q) {
+                                 const DFlash2SelectParams* sel_params, DraftTokenDist* h_out_q) {
+    if (num_draft <= 0) return;
     @autoreleasepool {
         if (impl_->df2_loaded) {
-            impl_->run_dflash2_draft(anchor_tok, anchor_pos, num_draft, h_out_drafts, slot_id, h_out_q);
+            impl_->run_dflash2_draft(anchor_tok, anchor_pos, num_draft, h_out_drafts, slot_id, sel_params, h_out_q);
         } else {
             impl_->run_dspark_draft(anchor_tok, anchor_pos, num_draft, h_out_drafts, slot_id);
             if (h_out_q) {
@@ -7247,6 +7227,33 @@ void Inkling2Model::fill_runtime_profile(RuntimeProfile& p) const {
     p.prefix_snapshots = num_snapshots;
     p.ssd_cache_enabled = ssd_cache.enabled();
     p.ssd_cache_dirs = ssd_cache.enabled() ? static_cast<int>(ssd_cache.dirs().size()) : 0;
+}
+
+namespace {
+bool query_metal_gpu_memory_info(GpuMemoryInfo& out) {
+    out = GpuMemoryInfo{};
+    @autoreleasepool {
+        static id<MTLDevice> s_dev = nil;
+        static std::once_flag s_once;
+        std::call_once(s_once, []() { s_dev = MTLCreateSystemDefaultDevice(); });
+        if (!s_dev) return false;
+        const uint64_t total = static_cast<uint64_t>([s_dev recommendedMaxWorkingSetSize]);
+        if (total == 0) return false;
+        const uint64_t used = static_cast<uint64_t>([s_dev currentAllocatedSize]);
+        out.available = true;
+        out.process_budget = true;
+        out.vram_used_bytes = used;
+        out.vram_total_bytes = total;
+        return true;
+    }
+}
+
+struct MetalGpuMemoryRegistrar {
+    MetalGpuMemoryRegistrar() {
+        set_gpu_memory_query_provider(&query_metal_gpu_memory_info);
+    }
+};
+static const MetalGpuMemoryRegistrar g_metal_gpu_mem_registrar{};
 }
 
 }

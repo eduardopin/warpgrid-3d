@@ -636,28 +636,59 @@ inline double vcap_prior_round_cost_ms(int batch_size, int L, int max_seq_pos = 
 
 class VcapCostTracker {
     AdaptiveKLatencyTracker tracker_;
+    double prior_scale_ = 1.0;
+    uint32_t t1_probed_mask_ = 0u;
 public:
     explicit VcapCostTracker(double alpha = AdaptiveKLatencyTracker::kDefaultAlpha)
         : tracker_(alpha) {}
 
     double alpha() const { return tracker_.alpha(); }
-    void reset() { tracker_.reset(); }
+    double prior_scale() const { return prior_scale_; }
+    void reset() {
+        tracker_.reset();
+        prior_scale_ = 1.0;
+        t1_probed_mask_ = 0u;
+    }
+
+    void mark_t1_probed(int max_seq_pos) {
+        int b = adaptive_k_ctx_bucket(max_seq_pos);
+        if (b >= 0 && b < 32) t1_probed_mask_ |= (1u << b);
+    }
+
+    bool t1_probed(int max_seq_pos) const {
+        int b = adaptive_k_ctx_bucket(max_seq_pos);
+        return (b >= 0 && b < 32) && ((t1_probed_mask_ & (1u << b)) != 0u);
+    }
 
     bool has_entry(int batch_size, int L, int max_seq_pos = 0) const {
         int total_rows = std::max(1, batch_size) * std::max(1, L);
         return tracker_.has_entry(batch_size, total_rows, adaptive_k_ctx_bucket(max_seq_pos));
     }
 
+    bool has_spec_entry(int batch_size, int max_seq_pos = 0, int max_l = 16) const {
+        for (int l = 2; l <= max_l; ++l) {
+            if (has_entry(batch_size, l, max_seq_pos)) return true;
+        }
+        return false;
+    }
+
     double cost_ms(int batch_size, int L, int max_seq_pos = 0, int tp_size = 1) const {
         int total_rows = std::max(1, batch_size) * std::max(1, L);
-        double prior = vcap_prior_round_cost_ms(batch_size, L, max_seq_pos, tp_size);
+        double prior = vcap_prior_round_cost_ms(batch_size, L, max_seq_pos, tp_size) * prior_scale_;
         return tracker_.estimate_ms(batch_size, total_rows, adaptive_k_ctx_bucket(max_seq_pos), prior);
     }
 
     double observe(int batch_size, int L, int max_seq_pos, double measured_ms, int tp_size = 1) {
         int total_rows = std::max(1, batch_size) * std::max(1, L);
-        double prior = vcap_prior_round_cost_ms(batch_size, L, max_seq_pos, tp_size);
-        return tracker_.observe(batch_size, total_rows, adaptive_k_ctx_bucket(max_seq_pos), measured_ms, prior);
+        double raw_prior = vcap_prior_round_cost_ms(batch_size, L, max_seq_pos, tp_size);
+        double prior = raw_prior * prior_scale_;
+        double est = tracker_.observe(batch_size, total_rows, adaptive_k_ctx_bucket(max_seq_pos), measured_ms, prior);
+        if (measured_ms > 0.0 && std::isfinite(measured_ms) && raw_prior > 0.0) {
+            double ratio = std::clamp(measured_ms / raw_prior, 0.1, 20.0);
+            double a = tracker_.alpha();
+            prior_scale_ = (1.0 - a) * prior_scale_ + a * ratio;
+        }
+        return est;
     }
 };
 
@@ -670,7 +701,9 @@ inline int select_vcap_verify_k(
     int conf_stride,
     int max_seq_pos = 0,
     int tp_size = 1,
-    const VcapCostTracker* cost_tracker = nullptr) {
+    const VcapCostTracker* cost_tracker = nullptr,
+    bool allow_bypass = false,
+    double bypass_overhead_ms = 0.0) {
     if (batch_size <= 0 || max_draft_k <= 0 || min_rem <= 0) return 0;
     int max_fit_l = max_batch_tokens / batch_size;
     if (max_fit_l < 2) return 0;
@@ -679,6 +712,16 @@ inline int select_vcap_verify_k(
 
     double best_rate = -1.0;
     int best_k = 1;
+    if (allow_bypass && batch_size == 1 && cost_tracker != nullptr &&
+        cost_tracker->has_entry(1, 1, max_seq_pos) &&
+        cost_tracker->has_spec_entry(1, max_seq_pos, limit + 1)) {
+        double raw_t1 = cost_tracker->cost_ms(1, 1, max_seq_pos, tp_size);
+        double t1_cost = raw_t1 + std::max(0.0, bypass_overhead_ms);
+        if (raw_t1 >= 1.0 && t1_cost > 0.0) {
+            best_rate = 1.0 / t1_cost;
+            best_k = 0;
+        }
+    }
     for (int k = 1; k <= limit; ++k) {
         double expected_toks = 0.0;
         for (int b = 0; b < batch_size; ++b) {
@@ -705,6 +748,64 @@ inline int select_vcap_verify_k(
     }
     return best_k;
 }
+
+inline bool should_probe_vcap_t1(
+    bool is_df2,
+    bool vcap_enabled,
+    int force_verify_k,
+    int pos,
+    const VcapCostTracker& tracker) {
+    return is_df2 && vcap_enabled && force_verify_k <= 0 &&
+           tracker.has_spec_entry(1, pos) &&
+           !tracker.has_entry(1, 1, pos) &&
+           !tracker.t1_probed(pos);
+}
+
+class DFlash2BypassGuard {
+    int consecutive_slow_ = 0;
+    int cooldown_remaining_ = 0;
+    int probe_streak_ = 0;
+public:
+    static constexpr int kSlowTrigger = 3;
+    static constexpr int kBaseCooldown = 16;
+    static constexpr int kMaxCooldown = 64;
+    static constexpr double kMinSpeedRatio = 0.95;
+
+    bool should_skip_spec() const { return cooldown_remaining_ > 0; }
+    int cooldown_remaining() const { return cooldown_remaining_; }
+    int consecutive_slow() const { return consecutive_slow_; }
+
+    void on_skipped_step() {
+        if (cooldown_remaining_ > 0) --cooldown_remaining_;
+    }
+
+    void observe_bypass() {
+        ++consecutive_slow_;
+        if (consecutive_slow_ >= kSlowTrigger) {
+            ++probe_streak_;
+            cooldown_remaining_ = std::min(kMaxCooldown, kBaseCooldown << std::min(2, probe_streak_ - 1));
+            consecutive_slow_ = 0;
+        }
+    }
+
+    void observe_spec_round(int emitted, double round_ms, double t1_ms) {
+        if (emitted <= 0 || round_ms < 1.0 || t1_ms < 1.0) return;
+        double spec_tps = static_cast<double>(emitted) / round_ms;
+        double t1_tps = 1.0 / t1_ms;
+        if (spec_tps < kMinSpeedRatio * t1_tps) {
+            observe_bypass();
+        } else {
+            consecutive_slow_ = 0;
+            probe_streak_ = 0;
+        }
+    }
+
+    void reset() {
+        consecutive_slow_ = 0;
+        cooldown_remaining_ = 0;
+        probe_streak_ = 0;
+    }
+};
 
 inline int select_batch_verify_k(bool is_dflash2, int batch_size, int max_draft_k, int min_rem, int max_batch_tokens = 2048) {
     if (batch_size <= 0 || max_draft_k <= 0 || min_rem <= 0) return 0;
@@ -1108,6 +1209,77 @@ inline int max_heavy_prefill_chunks_per_iter(size_t prefilling_count, size_t dec
     return 1;
 }
 
+/**
+ * Limits the prompt tokens that the server reads between two decode steps while a slot is writing, and lets short
+ * prompts go first. After `kMaxWaits` rounds in a row without a chunk, a long prompt reads one before the short ones.
+ * A `limit` of 0, the value of a model that sets none, changes nothing.
+ */
+class PrefillStop {
+public:
+    static constexpr int kMaxWaits = 4;
+
+    PrefillStop(int chunk, int limit, bool slot_writes) : chunk_(chunk), limit_(limit), writes_(slot_writes) {}
+
+    /** Returns whether a long prompt that waited for `waits` rounds may go before the short ones. */
+    bool long_turn_due(int waits) const noexcept { return limit_ > 0 && waits >= kMaxWaits; }
+
+    /** Lets a long prompt read one chunk first. The caller makes sure that one can read in this round. */
+    void give_long_turn() noexcept { long_first_ = true; }
+
+    /** Returns whether a long prompt still has its turn. Short prompts wait for it while a slot writes. */
+    bool long_first() const noexcept { return long_first_; }
+
+    /** Returns the new count of waiting rounds at the end of a round. `long_waits` tells whether a long prompt is unread. */
+    int waits_after_round(int waits, bool long_waits) const noexcept {
+        return limit_ > 0 && long_waits && !long_read_ ? waits + 1 : 0;
+    }
+
+    /** Returns whether a limit applies now. */
+    bool limited() const noexcept { return limit_ > 0 && writes_; }
+
+    /** Returns the largest rest of a prompt that counts as short. */
+    int short_prompt() const noexcept { return limited() ? std::min(chunk_, limit_) : chunk_; }
+
+    /** Returns the largest number of tokens of the next model call. `mega_chunk` is the size that the model can take now. */
+    int chunk(int mega_chunk) const noexcept { return limited() ? short_prompt() : std::max(chunk_, mega_chunk); }
+
+    /** Returns how many of `tokens` may still be read before the next decode step. */
+    int left(int tokens) const noexcept { return limited() ? std::min(tokens, std::max(0, limit_ - used_)) : tokens; }
+
+    /**
+     * Returns whether a prompt with `rest` unread tokens may read its next chunk now. A long prompt waits for the
+     * `short_tokens` that short prompts still have to read, also when no slot writes yet.
+     */
+    bool allows(int rest, int short_tokens) const noexcept {
+        const bool is_long = rest > short_prompt();
+        if (long_first_ && !is_long && limited()) return false;
+        const int reserved = is_long && !long_first_ ? short_tokens : 0;
+        if (!limited()) return limit_ <= 0 || reserved == 0;
+        const int next = std::min(rest, short_prompt());
+        return left(next) == next && (reserved == 0 || left(next + reserved) == next + reserved);
+    }
+
+    /** Counts `tokens` that a model call has read. */
+    void read(int tokens, bool is_long = false) noexcept {
+        if (limited()) used_ += tokens;
+        if (is_long) {
+            long_read_ = true;
+            long_first_ = false;
+        }
+    }
+
+    /** Applies the limit from now on, because a prompt is complete and its slot starts to write. */
+    void slot_writes() noexcept { writes_ = true; }
+
+private:
+    int chunk_;
+    int limit_;
+    int used_ = 0;
+    bool writes_;
+    bool long_first_ = false;
+    bool long_read_ = false;
+};
+
 inline int compute_common_prefix_pages(
     const std::vector<std::vector<int32_t>>& slot_blocks,
     const int32_t* slots,
@@ -1142,6 +1314,19 @@ inline int compute_common_prefix_pages(
         common = p + 1;
     }
     return (common >= 4) ? common : 0;
+}
+
+inline bool can_resume_dspark_in_place(
+    int slot_start, int slot_written, int cached_tokens, int plen, int df2_swa, int df2_cap) {
+    if (cached_tokens == 0) return true;
+    if (df2_swa > 0 && (plen - cached_tokens) >= df2_swa) return true;
+    if (slot_start < 0 || slot_written < cached_tokens) return false;
+    int need_start = (df2_swa > 0) ? std::max(0, cached_tokens - df2_swa) : 0;
+    if (slot_start > need_start) return false;
+    if (slot_written == cached_tokens) return true;
+    if (df2_swa <= 0) return true;
+    int eff_cap = std::max(df2_swa, df2_cap);
+    return slot_written <= eff_cap || (slot_written - cached_tokens) <= (eff_cap - df2_swa);
 }
 
 struct SlotPrefixSelection {
@@ -1393,6 +1578,25 @@ public:
         return victim;
     }
 
+    void set_min_valid_swa(int slot_id, int pos) {
+        if (slot_id < 0 || slot_id >= max_slots_ || pos <= 0) return;
+        if (pos > min_valid_swa_[(size_t)slot_id]) min_valid_swa_[(size_t)slot_id] = pos;
+    }
+
+    int slot_min_valid_swa(int slot_id) const {
+        if (slot_id < 0 || slot_id >= max_slots_) return 0;
+        return min_valid_swa_[(size_t)slot_id];
+    }
+
+    bool slot_swa_complete(int slot_id, int len = -1) const {
+        if (slot_id < 0 || slot_id >= max_slots_) return false;
+        int mvs = min_valid_swa_[(size_t)slot_id];
+        if (mvs <= 0) return true;
+        int valid_len = (len >= 0) ? len : (int)tokens_[(size_t)slot_id].size();
+        int earliest = (sliding_window_ > 0) ? std::max(0, valid_len - sliding_window_) : 0;
+        return earliest >= mvs;
+    }
+
     void restore_slot(int slot_id, const std::vector<int32_t>& toks) {
         if (slot_id < 0 || slot_id >= max_slots_) return;
         tokens_[(size_t)slot_id] = toks;
@@ -1403,5 +1607,49 @@ public:
         last_touch_[(size_t)slot_id] = ++clock_;
     }
 };
+
+struct ExactDecoderSuffixPlan {
+    int chunk_len = 0;
+    bool encoder_only = false;
+    int suffix_origin = 0;
+};
+
+inline int exact_decoder_suffix_min_valid_swa(int suffix_origin, int min_suffix_rows, int sliding_window) {
+    if (suffix_origin <= 0) return 0;
+    int warmup = (sliding_window > 0 && min_suffix_rows > sliding_window)
+                     ? (min_suffix_rows - sliding_window)
+                     : std::max(0, min_suffix_rows);
+    return suffix_origin + warmup;
+}
+
+inline ExactDecoderSuffixPlan plan_exact_decoder_suffix_chunk(
+    int p, int chunk, int plen, int next_cp, int min_suffix_rows,
+    int current_suffix_origin, bool allow_encoder_only, int block_align = 64) {
+    if (current_suffix_origin > p) current_suffix_origin = 0;
+    int n = std::min(chunk, plen - p);
+    if (next_cp > 0 && p < next_cp && p + n > next_cp) {
+        n = next_cp - p;
+    }
+    if (!allow_encoder_only || min_suffix_rows <= 0 || n <= 0) {
+        return {n, false, current_suffix_origin};
+    }
+    int target = (next_cp > 0 && p < next_cp && next_cp < plen) ? next_cp : plen;
+    if (target - p <= chunk) {
+        return {n, false, current_suffix_origin};
+    }
+    int align = std::max(1, block_align);
+    int max_enc_end = target - min_suffix_rows;
+    int enc_boundary = (max_enc_end > 0) ? ((max_enc_end / align) * align) : 0;
+    if (p < enc_boundary) {
+        if (p + n <= enc_boundary) {
+            return {n, true, p + n};
+        }
+        int enc_len = enc_boundary - p;
+        if (enc_len >= 512 && target - enc_boundary <= chunk) {
+            return {enc_len, true, enc_boundary};
+        }
+    }
+    return {n, false, current_suffix_origin};
+}
 
 } // namespace ink

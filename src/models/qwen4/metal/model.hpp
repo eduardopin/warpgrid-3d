@@ -1,4 +1,6 @@
 #pragma once
+#include "elastic_decode.hpp"
+#include "expert_pool.hpp"
 #include "models/qwen4/config.hpp"
 #include "models/qwen4/loop_sidecar.hpp"
 #include "prefix_cache.hpp"
@@ -31,6 +33,7 @@ public:
     int max_batch_tokens = 512;
     int num_kv_blocks = 0;
     int num_snapshots = 0;
+    bool prefix_cache_enabled = true;
     double hicache_ram_gb = -1.0;
     std::string ssd_cache_dir;
     double ssd_cache_gb = 8.0;
@@ -98,6 +101,13 @@ public:
     void fill_cold_moe_metrics(ColdMoeMetrics& cm) const;
     bool supports_ragged_prefill() const;
     int  max_dspark_slots() const;
+    ElasticDecodePolicy elastic_decode_policy() const {
+        return elastic_policy_for(ElasticModelFamily::Qwen4, !dflash2_dir.empty(), ngram_drafter_active());
+    }
+    int  effective_batch_draft_k(int batch_size, int requested_k, bool any_stochastic = false) const {
+        return elastic_batch_draft_k(
+            elastic_decode_policy(), batch_size, requested_k, any_stochastic, max_batch_tokens);
+    }
     bool spec_verify_ready() const;
     bool ngram_drafter_active() const;
     // Cache hit (in-place, snapshot or SSD): the slot holds prompt tokens [0, n) it did not forward.
@@ -187,6 +197,12 @@ public:
     Qwen4LoopStats get_loop_stats() const;
     void run_tp_worker_loop() {}
     void shutdown_tp_workers() {}
+    void set_expert_pool(ExpertPoolClient* pool, int deadline_ms = kExpertPoolDefaultDeadlineMs);
+    std::string expert_pool_quant_format() const;
+    bool eval_routed_experts(
+        int layer_idx, int T, int K,
+        const uint16_t* act_bf16, const int32_t* ids, const float* weights,
+        uint16_t* out_bf16);
 
 private:
     std::unique_ptr<Impl> impl_;

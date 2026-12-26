@@ -27,8 +27,14 @@
 #endif
 #include <vector>
 
-#ifndef WARPGRID_METAL
+#if !defined(WARPGRID_METAL) && !defined(WARPGRID_NO_CUDA)
+#if defined(WARPGRID_ROCM)
+#include <hip/hip_runtime.h>
+using DsGpuStream = hipStream_t;
+#else
 #include <cuda_runtime.h>
+using DsGpuStream = cudaStream_t;
+#endif
 #include <dlfcn.h>
 #ifdef WARPGRID_USE_IBVERBS
 #include <infiniband/verbs.h>
@@ -84,6 +90,11 @@ enum class DsTpOp : int32_t {
     SetSlotBlockTable = 22,
     SaveBoundarySnapshot = 23,
     RestoreBoundarySnapshot = 24,
+    ForwardVerifyCommitDraftSampled = 25,
+    DsparkDraftTree = 26,
+    ForwardVerifyTree = 27,
+    CommitTreePath = 28,
+    DumpReapProfile = 29,
 };
 
 struct DsTpStepCmd {
@@ -92,6 +103,12 @@ struct DsTpStepCmd {
     int32_t start_pos = 0;
     int32_t slot_id = 0;
     int32_t n_toks = 0;
+    uint8_t encoder_only = 0;
+    int32_t suffix_origin = 0;
+    uint64_t step_seed = 0;
+    float temp = 0.0f;
+    float top_p = 1.0f;
+    int32_t top_k = 0;
 };
 
 inline bool ds_parse_host_port(const std::string& spec, std::string& host, int& port) {
@@ -214,7 +231,8 @@ public:
         return addr;
     }
 
-    void listen_on(const std::string& bind_host, int port) {
+    /** Listens on `port`, or on a free port that the system chooses when it is 0. Returns the port in use. */
+    int listen_on(const std::string& bind_host, int port) {
         sockaddr_in addr = resolve_ipv4(bind_host, port);
         listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
         if (listen_fd_ == kInvalidSocket) throw std::runtime_error("DsTpControlLink socket failed");
@@ -230,7 +248,15 @@ public:
             close_all();
             throw std::runtime_error("DsTpControlLink listen failed: " + msg);
         }
+        socklen_t len = sizeof(addr);
+        if (::getsockname(listen_fd_, reinterpret_cast<sockaddr*>(&addr), &len) != 0) {
+            close_all();
+            throw std::runtime_error("DsTpControlLink getsockname failed");
+        }
+        return ntohs(addr.sin_port);
     }
+
+    int listen_ephemeral(const std::string& host) { return listen_on(host, 0); }
 
     void accept_workers(int tp_size) {
         peer_fds_.assign((size_t)(tp_size - 1), kInvalidSocket);
@@ -275,6 +301,18 @@ public:
 
     void recv_bytes(void* buf, size_t n) {
         recv_all(master_fd_, buf, n);
+    }
+
+    void send_to_master(const void* buf, size_t n) {
+        send_all(master_fd_, buf, n);
+    }
+
+    void recv_from_peer(size_t peer_idx, void* buf, size_t n) {
+        recv_all(peer_fds_.at(peer_idx), buf, n);
+    }
+
+    size_t peer_count() const {
+        return peer_fds_.size();
     }
 
     void exchange_peer(const void* send_buf, void* recv_buf, size_t n, int tp_rank) {
@@ -425,7 +463,7 @@ public:
     }
 };
 
-#ifndef WARPGRID_METAL
+#if !defined(WARPGRID_METAL) && !defined(WARPGRID_NO_CUDA)
 #ifdef WARPGRID_USE_IBVERBS
 class DsTpRdmaAllReduce {
 public:
@@ -1138,9 +1176,9 @@ class DsTpNcclComm {
     using FnCommInitRank = Result (*)(CommHandle*, int, UniqueId, int);
     using FnCommDestroy = Result (*)(CommHandle);
     using FnCommAbort = Result (*)(CommHandle);
-    using FnAllReduce = Result (*)(const void*, void*, size_t, int, int, CommHandle, cudaStream_t);
-    using FnBroadcast = Result (*)(const void*, void*, size_t, int, int, CommHandle, cudaStream_t);
-    using FnAllGather = Result (*)(const void*, void*, size_t, int, CommHandle, cudaStream_t);
+    using FnAllReduce = Result (*)(const void*, void*, size_t, int, int, CommHandle, DsGpuStream);
+    using FnBroadcast = Result (*)(const void*, void*, size_t, int, int, CommHandle, DsGpuStream);
+    using FnAllGather = Result (*)(const void*, void*, size_t, int, CommHandle, DsGpuStream);
     using FnGetErrorString = const char* (*)(Result);
 
     void* dl_ = nullptr;
@@ -1240,8 +1278,14 @@ public:
             throw std::runtime_error("Invalid --tp-master (expected HOST:PORT): " + master_addr);
         }
 
+#if defined(WARPGRID_ROCM)
+        const char* env_rccl = std::getenv("WARPGRID_RCCL_LIB");
+        const char* env_lib = std::getenv("WARPGRID_NCCL_LIB");
+        const char* candidates[] = {env_rccl, env_lib, "librccl.so.1", "librccl.so", "/opt/rocm/lib/librccl.so.1", "/opt/rocm/lib/librccl.so"};
+#else
         const char* env_lib = std::getenv("WARPGRID_NCCL_LIB");
         const char* candidates[] = {env_lib, "libnccl.so.2", "libnccl.so"};
+#endif
         for (const char* path : candidates) {
             if (!path || !path[0]) continue;
             dl_ = ::dlopen(path, RTLD_NOW | RTLD_GLOBAL);
@@ -1297,32 +1341,32 @@ public:
         }
     }
 
-    void allreduce_sum_f32(float* dev_buf, size_t count, cudaStream_t stream) const {
+    void allreduce_sum_f32(float* dev_buf, size_t count, DsGpuStream stream) const {
         if (tp_size <= 1 || count == 0) return;
         check(fn_allreduce_(dev_buf, dev_buf, count, kNcclFloat32, kNcclSum, comm_, stream), "ncclAllReduce");
     }
 
-    void allreduce_sum_bf16(uint16_t* dev_buf, size_t count, cudaStream_t stream) const {
+    void allreduce_sum_bf16(uint16_t* dev_buf, size_t count, DsGpuStream stream) const {
         if (tp_size <= 1 || count == 0) return;
         check(fn_allreduce_(dev_buf, dev_buf, count, kNcclBfloat16, kNcclSum, comm_, stream), "ncclAllReduce_bf16");
     }
 
-    void broadcast_f32(float* dev_buf, size_t count, int root, cudaStream_t stream) const {
+    void broadcast_f32(float* dev_buf, size_t count, int root, DsGpuStream stream) const {
         if (tp_size <= 1 || count == 0) return;
         check(fn_broadcast_(dev_buf, dev_buf, count, kNcclFloat32, root, comm_, stream), "ncclBroadcast(f32)");
     }
 
-    void broadcast_u8(void* dev_buf, size_t bytes, int root, cudaStream_t stream) const {
+    void broadcast_u8(void* dev_buf, size_t bytes, int root, DsGpuStream stream) const {
         if (tp_size <= 1 || bytes == 0) return;
         check(fn_broadcast_(dev_buf, dev_buf, bytes, kNcclUint8, root, comm_, stream), "ncclBroadcast(u8)");
     }
 
-    void allgather_f32(const float* send_buf, float* recv_buf, size_t send_count, cudaStream_t stream) const {
+    void allgather_f32(const float* send_buf, float* recv_buf, size_t send_count, DsGpuStream stream) const {
         if (tp_size <= 1 || send_count == 0) return;
         check(fn_allgather_(send_buf, recv_buf, send_count, kNcclFloat32, comm_, stream), "ncclAllGather(f32)");
     }
 
-    void allgather_u8(const void* send_buf, void* recv_buf, size_t send_bytes, cudaStream_t stream) const {
+    void allgather_u8(const void* send_buf, void* recv_buf, size_t send_bytes, DsGpuStream stream) const {
         if (tp_size <= 1 || send_bytes == 0) return;
         check(fn_allgather_(send_buf, recv_buf, send_bytes, kNcclUint8, comm_, stream), "ncclAllGather(u8)");
     }

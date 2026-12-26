@@ -1,8 +1,8 @@
-warpgrid
-warpgrid-nocuda
-warpgrid-tui
-warpgrid-dash
-warpgrid-android-*
+/warpgrid
+/warpgrid-nocuda
+/warpgrid-tui
+/warpgrid-dash
+/warpgrid-android-*
 libwarpgrid_android.so
 *.o
 *.air
@@ -15,10 +15,22 @@ bench_hw/hw_probe_metal
 tests/test_host
 tests/test_host_asan
 tests/test_host_cov
+tests/test_hy4_flash_fitq2_cuda
+tests/test_hy4_flash_vision_cuda
+tests/test_hy4_flash_model_cuda
 *.profraw
 *.profdata
 *.dSYM/
 tests/test_metal_kernels
+tests/test_rocm_kernels
+tests/test_hy4_flash_rocm
+tests/test_hy4_flash_rocm_kv
+tests/bench_hy4_flash_rocm
+tests/test_hy4_flash_rocm_vision
+tests/test_hy4_flash_rocm_vision_weights
+tests/test_hy4_flash_rocm_model_weights
+tests/test_qwen4_rocm_prefill
+tests/test_qwen4_rocm_decode
 .agenfk/
 .DS_Store
 tests/test_vulkan_kernels
@@ -38,6 +50,14 @@ tests/test_spec23_hicache_host_asan
 assets/demo-x/
 assets/qwen4-4way-demo.mov
 __pycache__/
+mobile/ios/build/
+mobile/android/.gradle/
+mobile/android/app/build/
+mobile/android/app/.cxx/
+mobile/android/build/
+configs/fleet_e2e.local.toml
+bench/fleet_e2e_results/
+tests/test_hy4_flash_metal_live
 
 # WarpGrid 3D specialized binaries
 warpgrid-3d

@@ -1,7 +1,12 @@
 #pragma once
 #include "certified_lm_head.hpp"
+#include "elastic_decode.hpp"
+#include "expert_pool.hpp"
 #include "ngram_suffix_drafter.hpp"
 #include "models/qwen4/config.hpp"
+#include "models/qwen4/fitq_weights.hpp"
+#include "fitq2_format.hpp"
+#include "cuda/kernels_fitq.cuh"
 #include "models/qwen4/hicache_policy.hpp"
 #include "models/qwen4/loop_sidecar.hpp"
 #include "models/qwen4/cuda/dflash2.hpp"
@@ -52,6 +57,20 @@ struct Qwen4Nvfp4Weight {
     int N = 0;
     int K = 0;
     bool prequant = false;
+    bool is_fitq_packed = false;
+    bool is_fitq2_packed = false;
+    bool is_fitq_plain8 = false;
+    const uint32_t* fitq_streams = nullptr;
+    const uint8_t* fitq_u8 = nullptr;
+    const uint16_t* fitq_srow = nullptr;
+    const uint32_t* fitq_in_signs = nullptr;
+    const uint32_t* fitq_out_signs = nullptr;
+    uint32_t fitq_code_id = 0u;
+    uint32_t fitq_W = 0u;
+    uint32_t fitq_rot_in = 1u;
+    uint32_t fitq_rot_out = 1u;
+    float fitq_unit = 0.0f;
+    float fitq_centre = 0.0f;
 };
 
 struct Qwen4Mxfp8Weight {
@@ -96,6 +115,9 @@ struct Qwen4PLEWeights {
 
     // NVMe / Host-RAM PLE mode (0 VRAM for 19.3 GiB FP8 n-gram shards)
     bool nvme_mode = false;
+    bool fitq_mode = false;
+    bool fitq2_mode = false;
+    bool fitq2_bf16_shards = false;
     int64_t h_layer_multipliers[3] = {0, 0, 0};
     int64_t h_head_vocab_sizes[16] = {};
     int64_t h_head_offsets[16] = {};
@@ -379,6 +401,21 @@ struct Qwen4LayerWeights {
     uint8_t* w_down = nullptr;    // [256, 2048, 256]
     uint8_t* w_down_sc = nullptr; // [256, 2048, 32]
     float*   w_down_gs = nullptr; // [256]
+    bool moe_is_fitq = false;
+    bool moe_is_fitq2 = false;
+    uint32_t fitq_gu_rot_in = 1u;
+    uint32_t fitq_gu_rot_out = 1u;
+    uint32_t fitq_dn_rot_in = 1u;
+    uint32_t fitq_dn_rot_out = 1u;
+    Qwen4FitqExpertDesc* fitq_descs = nullptr;
+    uint32_t* fitq_gu_streams = nullptr;
+    uint16_t* fitq_gu_srow = nullptr;
+    uint32_t* fitq_gu_osigns = nullptr;
+    uint32_t* fitq_gu_isigns = nullptr;
+    uint32_t* fitq_dn_streams = nullptr;
+    uint16_t* fitq_dn_srow = nullptr;
+    uint32_t* fitq_dn_osigns = nullptr;
+    uint32_t* fitq_dn_isigns = nullptr;
 };
 
 struct Qwen4SlotState {
@@ -469,6 +506,11 @@ public:
     int tp_rank = 0;
     std::string tp_master = "127.0.0.1:29500";
     TpNcclComm tp_comm;
+    std::vector<bool> peer_owned_layers;
+    bool is_peer_owned_layer(int l) const {
+        return l >= 0 && static_cast<size_t>(l) < peer_owned_layers.size() &&
+               peer_owned_layers[static_cast<size_t>(l)];
+    }
     // Per-rank sharded dimensions (equal to full cfg dims when tp_size == 1)
     int lin_kh_loc = 16;
     int lin_vh_loc = 32;
@@ -504,6 +546,7 @@ public:
     std::vector<std::vector<int32_t>> h_snap_ngram_toks;
     bool draft_nvfp4 = false;
     bool user_no_graph = false;
+    bool prefix_cache_enabled = true;
     bool batch_spec_enabled = true;
     bool low_mem = false;
     bool hybrid_moe = false;
@@ -532,10 +575,12 @@ public:
     // Low-mem / 3-Tier Hybrid MoE & Q3_G32 / Q2_G32 runtime state
     bool checkpoint_moe_q3 = false;
     bool checkpoint_moe_q2 = false;
+    bool checkpoint_moe_fp8 = false;
     bool checkpoint_moe_mixed_q3_q2 = false;
     int num_q3_layers = 0;
     int num_q2_layers = 0;
-    std::vector<uint8_t> layer_moe_fmt; // per-layer format: 0=NVFP4, 1=Q3_G32, 2=Q2_G32
+    int num_fp8_layers = 0;
+    std::vector<uint8_t> layer_moe_fmt;
     bool dense_nvfp4_prequant = false;
     bool any_custom_gs_dense = false;
     bool tiered_moe_q3 = false;
@@ -594,6 +639,16 @@ public:
 
     // Weights
     __nv_bfloat16* embed_w = nullptr;       // [vocab, D]
+    FitqFile fitq_file;
+    bool is_fitq_model = false;
+    uint8_t* fitq_embed_u8 = nullptr;
+    uint16_t* fitq_embed_scale = nullptr;
+    float* d_fitq_x_rot = nullptr;
+    float* d_fitq_moe_x_rot = nullptr;
+    float* d_fitq_y_tilde = nullptr;
+    float* d_fitq_moe_gu_tilde = nullptr;
+    float* d_fitq_moe_act_rot = nullptr;
+    float* d_fitq_moe_dn_tilde = nullptr;
     __nv_bfloat16* lm_head_w = nullptr;     // [vocab, D] (rank 0)
     Qwen4Nvfp4Weight lm_head_fp4;           // [vocab, D] (rank 0)
     __nv_bfloat16* lm_head_w_loc = nullptr; // [vocab_count_loc, D] (sharded across TP ranks)
@@ -857,18 +912,20 @@ public:
     void fill_runtime_profile(RuntimeProfile& p) const; // startup only
     bool supports_ragged_prefill() const { return false; }
     int  max_dspark_slots() const { return (df2.loaded || spec_ngram) ? (batch_spec_enabled ? max_slots : 1) : 0; }
-    int  effective_batch_draft_k(int batch_size, int requested_k, bool any_stochastic = false) const {
-        if (batch_size <= 1 || requested_k <= 1) return requested_k;
-        // At B>=2, CUDA-graphed L=1 batched decode with float4 GDR + batched QSA + batched DFlash2 ctx
-        // consistently outperforms batched DFlash2 verify across both 1x and 2x DGX Spark (short & 8K ctx).
-        if (any_stochastic) return 0;
-        static const int max_spec_b = []() {
+    ElasticDecodePolicy elastic_decode_policy() const {
+        auto pol = elastic_policy_for(ElasticModelFamily::Qwen4, df2.loaded, spec_ngram);
+        static const int env_max_spec_b = []() {
             const char* env = std::getenv("WARPGRID_Q4_BATCH_SPEC_MAX_B");
-            return env ? std::atoi(env) : 1;
+            return env ? std::atoi(env) : -1;
         }();
-        if (batch_size > max_spec_b) return 0;
-        if (batch_size <= 4) return std::min(requested_k, 3);
-        return std::min(requested_k, 2);
+        if (env_max_spec_b >= 0) {
+            pol.max_batch_spec_b = env_max_spec_b;
+        }
+        return pol;
+    }
+    int  effective_batch_draft_k(int batch_size, int requested_k, bool any_stochastic = false) const {
+        return elastic_batch_draft_k(
+            elastic_decode_policy(), batch_size, requested_k, any_stochastic, max_batch_tokens);
     }
     void clear_slot_vision(int slot_id);
     void prepare_slot_mrope(int slot_id, const std::vector<PreprocessedImage>& images,
@@ -1006,6 +1063,23 @@ private:
     void stream_embed(const int32_t* h_tokens, int T);
     void stream_ple(const Qwen4PLEWeights& ple, int slot_id, const int32_t* h_tokens, int T);
     void stream_moe(int layer, int T);
+
+public:
+    void set_expert_pool(ExpertPoolClient* pool, int deadline_ms = kExpertPoolDefaultDeadlineMs);
+    std::string expert_pool_quant_format() const;
+    bool eval_routed_experts(
+        int layer_idx, int T, int K,
+        const uint16_t* act_bf16, const int32_t* ids, const float* weights,
+        uint16_t* out_bf16);
+
+private:
+    ExpertPoolClient* expert_pool_ = nullptr;
+    int expert_pool_deadline_ms_ = kExpertPoolDefaultDeadlineMs;
+    std::mutex expert_pool_eval_mu_;
+    std::vector<uint16_t> h_pool_act_in_;
+    std::vector<int32_t> h_pool_ids_;
+    std::vector<float> h_pool_wts_;
+    std::vector<uint16_t> h_pool_out_;
 };
 
 } // namespace ink

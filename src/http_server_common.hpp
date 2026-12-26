@@ -2,12 +2,17 @@
 #include "win32_compat.hpp"
 #include "auth.hpp"
 #include "dashboard_html.hpp"
+#include "expert_pool.hpp"
 #include "json.hpp"
+#include "pp_comm.hpp"
+#include "pp_wan_scheduler.hpp"
+#include "reap_profile.hpp"
 #include "telemetry.hpp"
 #include "tokenizer.hpp"
 #ifndef _WIN32
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -22,6 +27,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -61,7 +67,7 @@ inline std::string format_health_json(bool healthy, const std::string& error = "
     return out;
 }
 
-inline constexpr int kMaxDraftTokens = 8;
+inline constexpr int kMaxDraftTokens = 16;
 
 struct RequestErrorInfo {
     std::string message;
@@ -137,6 +143,26 @@ struct RequestTelemetryInput {
 
 // Shared HTTP/SSE transport, authentication, CORS, observability routes, and
 // socket lifecycle base class for OpenAIServer<ModelT> and DeepSeekOpenAIServer.
+inline bool validate_chat_request_params(const json::Value& req, std::string& out_err, std::string& out_param) {
+    out_err.clear();
+    out_param.clear();
+    if (!req.contains("messages") || !req["messages"].is_array() || req["messages"].arr.empty()) {
+        out_err = "'messages' must be a non-empty array";
+        out_param = "messages";
+        return false;
+    }
+    for (const char* key : {"max_tokens", "max_completion_tokens"}) {
+        if (req.contains(key) && req[key].type != json::Value::Null) {
+            if (!req[key].is_number() || req[key].as_double(0.0) < 1.0) {
+                out_err = std::string("'") + key + "' must be an integer >= 1";
+                out_param = key;
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 inline int resolve_requested_max_tokens(const json::Value& req, int max_seq_len) {
     const int fallback = std::max(1, max_seq_len);
     if (req.contains("max_tokens") && req["max_tokens"].is_number()) {
@@ -184,6 +210,9 @@ protected:
     std::string served_name_;
     int port_;
     std::string bind_host_ = "127.0.0.1";
+    std::atomic<int> bound_port_{0};
+    std::function<void(int)> on_listening_cb_;
+    bool install_sigpipe_ignore_ = true;
     std::string api_key_;
     bool dashboard_enabled_ = false;
     std::string dashboard_cors_origin_;
@@ -279,6 +308,13 @@ public:
         bind_host_ = host.empty() ? std::string("127.0.0.1") : std::move(host);
     }
 
+    void set_model_display_name(std::string display_name) {
+        metrics_.set_model_display_name(std::move(display_name));
+    }
+
+    void set_expert_pool_client(const ExpertPoolClient* client);
+    void set_pipeline_parallel_comm(const PpComm* comm, const PpWanTelemetry* wan_telem = nullptr);
+
     const std::string& bind_host() const {
         return bind_host_;
     }
@@ -296,6 +332,26 @@ public:
     int active_connections() {
         std::lock_guard<std::mutex> lk(conn_mu_);
         return active_connections_;
+    }
+
+    int bound_port() const {
+        return bound_port_.load(std::memory_order_acquire);
+    }
+
+    void set_on_listening_callback(std::function<void(int)> cb) {
+        on_listening_cb_ = std::move(cb);
+    }
+
+    void set_install_sigpipe_ignore(bool enable) {
+        install_sigpipe_ignore_ = enable;
+    }
+
+    int64_t active_requests() const {
+        return metrics_.active_requests();
+    }
+
+    uint64_t total_requests() const {
+        return metrics_.total_requests();
     }
 
     void set_keepalive_interval_ms(int ms) {
@@ -519,6 +575,28 @@ public:
         return send_all(fd, "data: " + chunk_json + "\n\n");
     }
 
+    static bool send_sse_tool_call_delta(socket_t fd, const std::string& served_name,
+                                         size_t index, const std::string& id,
+                                         const std::string& name,
+                                         const std::string& args_delta) {
+        std::string tc_json = "{\"index\":" + std::to_string(index);
+        if (!id.empty()) {
+            tc_json += ",\"id\":" + json::escape_str(id) + ",\"type\":\"function\"";
+        }
+        tc_json += ",\"function\":{";
+        bool need_comma = false;
+        if (!name.empty()) {
+            tc_json += "\"name\":" + json::escape_str(name);
+            need_comma = true;
+        }
+        if (need_comma) tc_json += ",";
+        tc_json += "\"arguments\":" + json::escape_str(args_delta) + "}}";
+        std::string chunk_json = "{\"id\":\"chatcmpl-warpgrid\",\"object\":\"chat.completion.chunk\",\"model\":"
+            + json::escape_str(served_name) + ",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":["
+            + tc_json + "]},\"finish_reason\":null}]}";
+        return send_all(fd, "data: " + chunk_json + "\n\n");
+    }
+
     static bool send_sse_done(socket_t fd, const std::string& served_name,
                               const std::string& finish_reason,
                               int prompt_len, int completion_tokens, int cached_tokens,
@@ -557,9 +635,12 @@ public:
         choice["message"] = std::move(msg);
         choice["finish_reason"] = json::Value{json::Value::String, false, 0, finish_reason};
 
+        const auto created_sec = std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
         json::Value resp;
         resp["id"] = json::Value{json::Value::String, false, 0, "chatcmpl-warpgrid"};
         resp["object"] = json::Value{json::Value::String, false, 0, "chat.completion"};
+        resp["created"] = json::Value{json::Value::Number, false, static_cast<double>(created_sec)};
         resp["model"] = json::Value{json::Value::String, false, 0, served_name};
         resp["choices"].type = json::Value::Array;
         resp["choices"].arr.push_back(std::move(choice));
@@ -574,42 +655,98 @@ public:
 #ifdef _WIN32
         ink::win32::ensure_winsock();
 #else
-        std::signal(SIGPIPE, SIG_IGN);
+        if (install_sigpipe_ignore_) {
+            std::signal(SIGPIPE, SIG_IGN);
+        }
 #endif
         on_before_start();
-        socket_t sfd = ::socket(AF_INET, SOCK_STREAM, 0);
+        const std::string effective_host =
+            (bind_host_.empty()) ? std::string("0.0.0.0")
+                                 : (ascii_iequals(bind_host_, "localhost") ? std::string("127.0.0.1") : bind_host_);
+        sockaddr_storage ss{};
+        socklen_t ss_len = 0;
+        int family = AF_INET;
+        in_addr v4{};
+        in6_addr v6{};
+        if (::inet_pton(AF_INET, effective_host.c_str(), &v4) == 1) {
+            auto* a4 = reinterpret_cast<sockaddr_in*>(&ss);
+            a4->sin_family = AF_INET;
+            a4->sin_addr = v4;
+            a4->sin_port = htons(static_cast<uint16_t>(port_));
+            ss_len = sizeof(sockaddr_in);
+            family = AF_INET;
+        } else if (::inet_pton(AF_INET6, effective_host.c_str(), &v6) == 1) {
+            auto* a6 = reinterpret_cast<sockaddr_in6*>(&ss);
+            a6->sin6_family = AF_INET6;
+            a6->sin6_addr = v6;
+            a6->sin6_port = htons(static_cast<uint16_t>(port_));
+            ss_len = sizeof(sockaddr_in6);
+            family = AF_INET6;
+        } else {
+            on_request_stop();
+            on_after_stop();
+            throw std::runtime_error("invalid bind_host: " + bind_host_);
+        }
+
+        socket_t sfd = ::socket(family, SOCK_STREAM, 0);
         if (sfd == kInvalidSocket) {
-            throw std::runtime_error("socket creation failed on port " + std::to_string(port_));
+            on_request_stop();
+            on_after_stop();
+            throw std::runtime_error("socket creation failed on " + bind_host_ + ":" + std::to_string(port_));
         }
         int opt = 1;
 #ifdef _WIN32
-        // On Windows SO_REUSEADDR allows another local process to bind the same port (hijacking);
-        // use SO_EXCLUSIVEADDRUSE instead to prevent port theft.
         ::setsockopt(sfd, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&opt), sizeof(opt));
 #else
         ::setsockopt(sfd, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&opt), sizeof(opt));
 #endif
-        sockaddr_in addr{};
-        addr.sin_family = AF_INET;
-        uint32_t bind_addr = static_cast<uint32_t>(INADDR_ANY);
-        std::string bind_err;
-        if (!parse_bind_ipv4_address(bind_host_, bind_addr, bind_err)) {
-            close_fd(sfd);
-            throw std::runtime_error(bind_err);
+        if (family == AF_INET6) {
+            int v6only = (effective_host == "::") ? 0 : 1;
+            ::setsockopt(sfd, IPPROTO_IPV6, IPV6_V6ONLY, reinterpret_cast<const char*>(&v6only), sizeof(v6only));
         }
-        addr.sin_addr.s_addr = bind_addr;
-        addr.sin_port = htons(static_cast<uint16_t>(port_));
-        if (::bind(sfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
+        if (::bind(sfd, reinterpret_cast<sockaddr*>(&ss), ss_len) < 0) {
             close_fd(sfd);
+            on_request_stop();
+            on_after_stop();
             throw std::runtime_error("bind failed on " + bind_host_ + ":" + std::to_string(port_));
         }
-        ::listen(sfd, 128);
+        if (::listen(sfd, 128) < 0) {
+            close_fd(sfd);
+            on_request_stop();
+            on_after_stop();
+            throw std::runtime_error("listen failed on " + bind_host_ + ":" + std::to_string(port_));
+        }
+        sockaddr_storage bound_ss{};
+        socklen_t bound_len = sizeof(bound_ss);
+        if (::getsockname(sfd, reinterpret_cast<sockaddr*>(&bound_ss), &bound_len) == 0) {
+            if (bound_ss.ss_family == AF_INET) {
+                port_ = ntohs(reinterpret_cast<const sockaddr_in*>(&bound_ss)->sin_port);
+            } else if (bound_ss.ss_family == AF_INET6) {
+                port_ = ntohs(reinterpret_cast<const sockaddr_in6*>(&bound_ss)->sin6_port);
+            }
+        } else if (port_ == 0) {
+            close_fd(sfd);
+            on_request_stop();
+            on_after_stop();
+            throw std::runtime_error("getsockname failed on " + bind_host_);
+        }
+        if (port_ <= 0) {
+            close_fd(sfd);
+            on_request_stop();
+            on_after_stop();
+            throw std::runtime_error("failed to resolve bound port on " + bind_host_);
+        }
+        bound_port_.store(port_, std::memory_order_release);
         {
             std::lock_guard<std::mutex> lk(listen_mu_);
             listen_fd_ = sfd;
         }
+        if (on_listening_cb_) {
+            on_listening_cb_(port_);
+        }
         log_listening();
         fflush(stderr);
+        try {
         while (!stop_requested_.load(std::memory_order_acquire)) {
             socket_t cfd = ::accept(sfd, nullptr, nullptr);
             if (cfd == kInvalidSocket) {
@@ -625,6 +762,8 @@ public:
 #endif
                 continue;
             }
+            int nodelay = 1;
+            ::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
 #ifdef SO_NOSIGPIPE
             int nosig = 1;
             ::setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));
@@ -701,9 +840,16 @@ public:
                 close_fd(cfd);
             }
         }
+        } catch (...) {
+            request_stop();
+            join_client_threads();
+            on_after_stop();
+            throw;
+        }
         close_listen_socket();
         on_request_stop();
         join_client_threads();
+        on_after_stop();
     }
 
 protected:
@@ -854,7 +1000,7 @@ protected:
         size_t header_end = std::string::npos;
         size_t content_len = 0;
         size_t expected_total = 0;
-        std::string method, path;
+        std::string method, path, query;
 
         while (true) {
             size_t to_read = sizeof(tmp);
@@ -890,6 +1036,7 @@ protected:
                     std::string_view hdrs(buf.data(), header_end);
                     std::string_view req_line = hdrs.substr(0, hdrs.find("\r\n"));
                     bool valid_req_line = parse_request_line(req_line, method, path);
+                    query = valid_req_line ? parse_request_query(req_line) : std::string();
                     if (!valid_req_line) {
                         metrics_.on_request_error();
                         send_json(fd, 400,
@@ -983,6 +1130,8 @@ protected:
             send_json(fd, 200, metrics_.format_status_json(), cors);
         } else if (method == "GET" && path == "/metrics") {
             send_text(fd, 200, "text/plain; version=0.0.4; charset=utf-8", metrics_.format_prometheus(), cors);
+        } else if (method == "GET" && path == "/reap_profile") {
+            handle_reap_profile(fd, parse_reap_reset_query(query), cors);
         } else if (method == "GET" && path == "/v1/models") {
             send_json(fd, 200,
                       "{\"object\":\"list\",\"data\":[{\"id\":" + json::escape_str(served_name_) + ",\"object\":\"model\"}]}",
@@ -1009,10 +1158,142 @@ protected:
     }
 
     virtual void handle_chat(socket_t fd, const json::Value& req) = 0;
+    virtual void handle_reap_profile(socket_t fd, bool reset, const std::string& cors) {
+        (void)reset;
+        send_json(fd, 404, "{\"error\":\"reap profiling not enabled\"}", cors);
+    }
     virtual void on_before_start() {}
     virtual void on_request_stop() {}
+    virtual void on_after_stop() {}
     virtual void log_listening() const = 0;
 };
+
+inline std::function<bool(ExpertPoolStatusSnapshot&)> make_expert_pool_status_sampler(const ExpertPoolClient* client) {
+    if (!client) return {};
+    return [client](ExpertPoolStatusSnapshot& out) -> bool {
+        const auto snap = client->snapshot_telemetry();
+        out.online_peers = snap.totals.online_peers;
+        out.degraded_peers = snap.totals.degraded_peers;
+        out.offline_peers = snap.totals.offline_peers;
+        out.total_peers = snap.totals.total_peers;
+        out.peers_gpu_mem_used_bytes = snap.totals.cluster_gpu_mem_used_bytes;
+        out.peers_gpu_mem_total_bytes = snap.totals.cluster_gpu_mem_total_bytes;
+        out.cluster_bw_gbps = snap.totals.cluster_bw_gbps;
+        out.remote_hits = snap.totals.remote_hits;
+        out.local_fallbacks = snap.totals.local_fallbacks;
+        out.timeouts = snap.totals.timeouts;
+        out.reconnects = snap.totals.reconnects;
+        out.late_replies_dropped = snap.totals.late_replies_dropped;
+        out.exposed_wait_ms_ema = snap.totals.exposed_wait_ms_ema;
+        out.wire_quant_mode = snap.totals.wire_quant_mode;
+        out.wire_bytes_raw = snap.totals.wire_bytes_raw;
+        out.wire_bytes_sent = snap.totals.wire_bytes_sent;
+        out.udp_fec_frames_sent = snap.totals.udp_fec_frames_sent;
+        out.udp_fec_frames_recv = snap.totals.udp_fec_frames_recv;
+        out.udp_fec_recoveries = snap.totals.udp_fec_recoveries;
+        out.udp_fec_tcp_fallbacks = snap.totals.udp_fec_tcp_fallbacks;
+        out.hedge_sends = snap.totals.hedge_sends;
+        out.hedge_wins = snap.totals.hedge_wins;
+        out.hedge_dedup_drops = snap.totals.hedge_dedup_drops;
+        out.primary_rtt_ema_ms = snap.totals.primary_rtt_ema_ms;
+        out.hedge_rtt_ema_ms = snap.totals.hedge_rtt_ema_ms;
+        out.peers.reserve(snap.peers.size());
+        for (const auto& p : snap.peers) {
+            ExpertPoolStatusNode n;
+            n.address = p.address;
+            n.role = p.role;
+            n.backend = expert_pool_backend_name(p.backend_id);
+            n.status = expert_pool_node_status_name(p.status);
+            n.layer_start = p.layer_start;
+            n.layer_end = p.layer_end;
+            n.gpu_mem_used_bytes = p.gpu_mem_used_bytes;
+            n.gpu_mem_total_bytes = p.gpu_mem_total_bytes;
+            n.bw_gbps = p.bw_gbps;
+            n.remote_hits = p.remote_hits;
+            n.local_fallbacks = p.local_fallbacks;
+            n.timeouts = p.timeouts;
+            n.reconnects = p.reconnects;
+            n.late_replies_dropped = p.late_replies_dropped;
+            n.exposed_wait_ms_ema = p.exposed_wait_ms_ema;
+            out.peers.push_back(std::move(n));
+        }
+        return out.total_peers > 0;
+    };
+}
+
+inline void HttpServerBase::set_expert_pool_client(const ExpertPoolClient* client) {
+    metrics_.set_expert_pool_sampler(make_expert_pool_status_sampler(client));
+}
+
+inline std::function<bool(PipelineParallelStatusSnapshot&)> make_pipeline_parallel_status_sampler(
+    const PpComm* comm, const PpWanTelemetry* wan_telem = nullptr) {
+    if (!comm) return {};
+    return [comm, wan_telem](PipelineParallelStatusSnapshot& out) -> bool {
+        if (!comm->config().enabled()) return false;
+        const auto snap = comm->snapshot_telemetry();
+        out.split_mode = snap.totals.split_mode;
+        out.stage_count = snap.totals.stage_count;
+        out.ready_stages = snap.totals.ready_stages;
+        out.fallback_stages = snap.totals.fallback_stages;
+        out.total_layers = snap.totals.total_layers;
+        out.cluster_gpu_mem_used_bytes = snap.totals.cluster_gpu_mem_used_bytes;
+        out.cluster_gpu_mem_total_bytes = snap.totals.cluster_gpu_mem_total_bytes;
+        out.total_handoffs = snap.totals.total_handoffs;
+        out.activations_sent = snap.totals.activations_sent;
+        out.activations_recv = snap.totals.activations_recv;
+        out.total_bytes_tx = snap.totals.total_bytes_tx;
+        out.total_bytes_rx = snap.totals.total_bytes_rx;
+        out.total_fallbacks = snap.totals.total_fallbacks;
+        out.stage_rtt_ema_ms = snap.totals.stage_rtt_ema_ms;
+        if (wan_telem) {
+            const auto ws = wan_telem->snapshot();
+            out.pp_spec_rounds = ws.pp_spec_rounds;
+            out.pp_spec_drafted = ws.pp_spec_drafted;
+            out.pp_spec_accepted = ws.pp_spec_accepted;
+            out.pp_spec_rtt_amortization = ws.pp_spec_rtt_amortization;
+            out.pp_microbatch_steps = ws.pp_microbatch_steps;
+            out.pp_microbatch_overlap_ms = ws.pp_microbatch_overlap_ms;
+        }
+        out.wire_quant_mode = snap.totals.wire_quant_mode;
+        out.wire_bytes_raw = snap.totals.wire_bytes_raw;
+        out.wire_bytes_sent = snap.totals.wire_bytes_sent;
+        out.hedge_sends = snap.totals.hedge_sends;
+        out.hedge_wins = snap.totals.hedge_wins;
+        out.hedge_dedup_drops = snap.totals.hedge_dedup_drops;
+        out.primary_rtt_ema_ms = snap.totals.primary_rtt_ema_ms;
+        out.hedge_rtt_ema_ms = snap.totals.hedge_rtt_ema_ms;
+        out.udp_fec_frames_sent = snap.totals.udp_fec_frames_sent;
+        out.udp_fec_frames_recv = snap.totals.udp_fec_frames_recv;
+        out.udp_fec_recoveries = snap.totals.udp_fec_recoveries;
+        out.udp_fec_tcp_fallbacks = snap.totals.udp_fec_tcp_fallbacks;
+        out.nodes.reserve(snap.nodes.size());
+        for (const auto& s : snap.nodes) {
+            PipelineParallelStatusNode n;
+            n.rank = s.rank;
+            n.role = s.role;
+            n.endpoint = s.endpoint;
+            n.backend = s.backend;
+            n.layer_start = s.layer_start;
+            n.layer_end = s.layer_end;
+            n.layer_count = s.layer_count;
+            n.tp_size = s.tp_size;
+            n.status = s.status;
+            n.gpu_mem_used_bytes = s.gpu_mem_used_bytes;
+            n.gpu_mem_total_bytes = s.gpu_mem_total_bytes;
+            n.handoffs = s.handoffs;
+            n.bytes_tx = s.bytes_tx;
+            n.bytes_rx = s.bytes_rx;
+            n.rtt_ema_ms = s.rtt_ema_ms;
+            n.fallbacks = s.fallbacks;
+            out.nodes.push_back(std::move(n));
+        }
+        return out.stage_count > 0;
+    };
+}
+
+inline void HttpServerBase::set_pipeline_parallel_comm(const PpComm* comm, const PpWanTelemetry* wan_telem) {
+    metrics_.set_pipeline_parallel_sampler(make_pipeline_parallel_status_sampler(comm, wan_telem));
+}
 
 namespace detail {
 inline std::atomic<int>& shutdown_signal_slot() {
@@ -1106,6 +1387,13 @@ struct SseDeltaEmitter {
         if (!stream) return true;
         last_write = std::chrono::steady_clock::now();
         return HttpServerBase::send_sse_tool_call(fd, served_name, tc, index);
+    }
+
+    bool send_tool_call_delta(size_t index, const std::string& id,
+                              const std::string& name, const std::string& args_delta) {
+        if (!stream) return true;
+        last_write = std::chrono::steady_clock::now();
+        return HttpServerBase::send_sse_tool_call_delta(fd, served_name, index, id, name, args_delta);
     }
 
     bool maybe_keepalive() {

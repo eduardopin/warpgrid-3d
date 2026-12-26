@@ -1,8 +1,16 @@
 #pragma once
+#include "elastic_decode.hpp"
 #include "expert_offload.hpp"
+#include "expert_pool.hpp"
 #include "models/qwen4/config.hpp"
+#include "models/qwen4/fitq_weights.hpp"
+#include "fitq2_loader.hpp"
+#include "rocm/kernels_fitq.hpp"
 #include "models/qwen4/rocm/cold_moe_offload.hpp"
 #include "prefix_cache.hpp"
+#include "csa2_paged_pool.hpp"
+#include "ngram_suffix_drafter.hpp"
+#include "runtime_profile.hpp"
 #include "models/qwen4/hicache_policy.hpp"
 #include "safetensors.hpp"
 #include "sampling.hpp"
@@ -13,6 +21,7 @@
 #include <hip/hip_runtime.h>
 #include <hipblas/hipblas.h>
 #include <hipblaslt/hipblaslt.h>
+#include <cmath>
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
@@ -26,7 +35,7 @@ namespace ink {
 struct ColdMoeMetrics;
 
 // The default-context VRAM estimator and the loader must agree on which
-// caches exist. Streamed KV has no device cache to snapshot or restore.
+// caches exist. Streamed KV snapshots are opt-in and live in host RAM.
 struct Qwen4RocmCacheOptions {
     bool stream = false;
     double prefix_gb = 8.0;
@@ -34,12 +43,16 @@ struct Qwen4RocmCacheOptions {
     Qwen4RocmCacheOptions() {
         if (const char* s = std::getenv("WARPGRID_Q4_KV_STREAM")) stream = std::atoi(s) != 0;
         const char* pc = std::getenv("WARPGRID_Q4_PREFIX_CACHE");
-        if (stream || (pc && std::atoi(pc) == 0)) {
+        if (pc && std::atoi(pc) == 0) {
             prefix_gb = 0;
-        } else if (const char* gb = std::getenv("WARPGRID_Q4_PREFIX_GB")) {
+            return;
+        }
+        if (stream && !pc) prefix_gb = 0;
+        if (const char* gb = std::getenv("WARPGRID_Q4_PREFIX_GB")) {
             char* end = nullptr;
             double cap = std::strtod(gb, &end);
-            if (end != gb && !*end) prefix_gb = cap == 0.0 ? 0.0 : std::max(1.0, cap);
+            if (end != gb && !*end && std::isfinite(cap))
+                prefix_gb = cap > 0.0 ? std::max(1.0, cap) : 0.0;
         }
     }
 };
@@ -50,6 +63,20 @@ struct Qwen4Nvfp4Weight {
     int N = 0;
     int K = 0;
     float global_scale = 1.0f;
+    bool is_fitq_packed = false;
+    bool is_fitq2_packed = false;
+    bool is_fitq_plain8 = false;
+    const uint32_t* fitq_streams = nullptr;
+    const uint8_t* fitq_u8 = nullptr;
+    const uint16_t* fitq_srow = nullptr;
+    const uint32_t* fitq_in_signs = nullptr;
+    const uint32_t* fitq_out_signs = nullptr;
+    uint32_t fitq_code_id = 0u;
+    uint32_t fitq_W = 0u;
+    uint32_t fitq_rot_in = 1u;
+    uint32_t fitq_rot_out = 1u;
+    float fitq_unit = 0.0f;
+    float fitq_centre = 0.0f;
 };
 
 struct Qwen4Fp8Weight {
@@ -100,6 +127,7 @@ struct Qwen4PLEWeights {
     // bytes into h_staged, and the GPU dequant kernel reads d_staged. When false the
     // original all-resident path above is used unchanged.
     bool nvme_mode = false;
+    bool fitq_mode = false;
     std::vector<std::string> shard_names;   // [split_ngram_parts] safetensors tensor names
     std::vector<const uint8_t*> mapped_shards; // borrowed from st, null for pread
     std::vector<int64_t> h_mult;            // [3]  host copies of the i64 records (locate inputs)
@@ -190,6 +218,22 @@ struct Qwen4LayerWeights {
     // are NULL and routed experts stream from disk through the shared VRAM pool.
     // Mirrors lw.moe_cold / lw.cold_experts in the Metal backend.
     bool moe_cold = false;
+    bool moe_is_fp8 = false;
+    bool moe_is_fitq = false;
+    bool moe_is_fitq2 = false;
+    uint32_t fitq_gu_rot_in = 1u;
+    uint32_t fitq_gu_rot_out = 1u;
+    uint32_t fitq_dn_rot_in = 1u;
+    uint32_t fitq_dn_rot_out = 1u;
+    Qwen4FitqExpertDesc* fitq_descs = nullptr;
+    uint32_t* fitq_gu_streams = nullptr;
+    uint16_t* fitq_gu_srow = nullptr;
+    uint32_t* fitq_gu_osigns = nullptr;
+    uint32_t* fitq_gu_isigns = nullptr;
+    uint32_t* fitq_dn_streams = nullptr;
+    uint16_t* fitq_dn_srow = nullptr;
+    uint32_t* fitq_dn_osigns = nullptr;
+    uint32_t* fitq_dn_isigns = nullptr;
     std::vector<Qwen4ColdExpertSlices> cold_experts; // [E] disk slices
     int cold_layer_base = 0;  // global expert index base for the RAM tier (layer * E)
 };
@@ -322,10 +366,15 @@ struct Qwen4SlotState {
     // 10 full layers
     std::vector<__hip_bfloat16*> k_cache;    // [max_seq_len, 2, 256]
     std::vector<__hip_bfloat16*> v_cache;    // [max_seq_len, 2, 256]
+    std::vector<uint8_t*> k_cache_fp8;
+    std::vector<uint8_t*> v_cache_fp8;
+    std::vector<float*> k_scale;
+    std::vector<float*> v_scale;
     // KV_STREAM (WARPGRID_Q4_KV_STREAM): host-mapped authoritative full-seq KV mirror,
     // per full-layer; VRAM holds only a shared per-layer stage (Qwen4Model::d_{k,v}_stage).
     std::vector<__hip_bfloat16*> k_mirror;
     std::vector<__hip_bfloat16*> v_mirror;
+    std::vector<Qwen4MappedKV> mapped_kv; // non-owning device aliases
     std::vector<__hip_bfloat16*> idx_k_tail; // [4, 128]
     std::vector<__hip_bfloat16*> idx_comp_k; // [max_seq_len / 4 + 2, 128]
 
@@ -384,6 +433,7 @@ public:
     // Cold-MoE expert streaming (WARPGRID_Q4_COLD_MOE=1): shared VRAM pool of
     // routed experts, LRU-managed, fed from disk slices on miss.
     bool cold_moe_active = false;
+    bool moe_is_fp8 = false;
     int cold_pool_slots = 0;
     Qwen4ColdExpertLru cold_lru;
     // Pool device buffers, contiguous [S slots] so kernels index e * stride unchanged.
@@ -411,8 +461,12 @@ public:
     // src/expert_offload.hpp so VRAM misses stage from RAM instead of disk pread.
     bool cold_ram_tier = false;
     Qwen4ColdRamTier cold_ram;
+    uint8_t* h_cold_ram = nullptr;          // optional mapped backing for cold_ram
+    const uint8_t* d_cold_ram = nullptr;    // device alias of the same allocation
+    bool expert_gather = false;
     std::vector<int32_t> cold_pool_ids;   // [max_batch_tokens * K] (pageable scratch)
-    int32_t* d_h_pool_ids_pinned = nullptr; // pinned H2D staging (true async)
+    int32_t* d_h_pool_ids_pinned = nullptr; // host staging for pool IDs
+    int32_t* d_mapped_route = nullptr;      // optional device alias, same allocation
     // Pinned async DMA ring + ink::ExpertReadQueue for Cold-MoE expert misses
     // (eliminates pageable ROCm bounce copies and per-miss GPU stream syncs).
     static constexpr int kColdPinRing = 32;
@@ -439,6 +493,7 @@ public:
     int max_batch_tokens = 512;
     int num_kv_blocks = 0;
     int num_snapshots = 0;
+    bool prefix_cache_enabled = true;
     int draft_k = 0;
     int tp_size = 1;
     int tp_rank = 0;
@@ -446,6 +501,11 @@ public:
     std::string dflash2_dir;
     std::string loop_sidecar_path;
     std::string loop_mode = "auto";
+    enum class KvDtype { BF16, FP8 };
+    KvDtype kv_dtype = KvDtype::BF16;
+    bool spec_ngram = false;
+    std::vector<NgramSuffixDrafter> ngram_drafters;
+    std::vector<bool> slot_last_draft_ngram;
     bool use_cuda_graph = true;
     bool profile_stages = false;
     bool fast_fp8 = false;
@@ -466,6 +526,18 @@ public:
 
     // Weights
     __hip_bfloat16* embed_w = nullptr;
+    FitqFile fitq_file;
+    fitq2::Fitq2Store fitq2_store;
+    bool is_fitq_model = false;
+    bool is_fitq2_model = false;
+    uint8_t* fitq_embed_u8 = nullptr;
+    uint16_t* fitq_embed_scale = nullptr;
+    float* d_fitq_x_rot = nullptr;
+    float* d_fitq_y_tilde = nullptr;
+    float* d_fitq_moe_gu_tilde = nullptr;
+    float* d_fitq_moe_act_rot = nullptr;
+    float* d_fitq_moe_dn_tilde = nullptr;
+    uint16_t* h_fitq_ple_pin = nullptr;
     __hip_bfloat16* lm_head_w = nullptr;
     Qwen4Nvfp4Weight lm_head_fp4;
     Qwen4Fp8Weight   lm_head_fp8_w;
@@ -479,6 +551,10 @@ public:
     std::vector<Qwen4BoundarySnapshot> snapshots;
     std::vector<__hip_bfloat16*> kv_pool_k;
     std::vector<__hip_bfloat16*> kv_pool_v;
+    std::vector<uint8_t*> kv_pool_k_fp8;
+    std::vector<uint8_t*> kv_pool_v_fp8;
+    std::vector<float*> kv_pool_k_scale;
+    std::vector<float*> kv_pool_v_scale;
     std::vector<__hip_bfloat16*> kv_pool_idx_comp_k;
     std::vector<std::vector<int32_t>> slot_block_table;
     std::vector<int> slot_prefilled_pos;
@@ -517,6 +593,7 @@ public:
     // full-seq KV lives in host-mapped Qwen4SlotState::{k,v}_mirror. Prefill DMAs the
     // layer's history mirror->stage, writes new tokens into stage, persists stage->mirror.
     bool kv_stream = false;
+    bool kv_gather = false;
     hipStream_t kv_copy_stream = nullptr;
     hipEvent_t kv_stage_free = nullptr;
     hipEvent_t kv_stage_ready = nullptr;
@@ -607,6 +684,10 @@ public:
     float**          d_batch_ssm_snap_ptrs = nullptr;
     __hip_bfloat16** d_batch_k_ptrs = nullptr;
     __hip_bfloat16** d_batch_v_ptrs = nullptr;
+    uint8_t**        d_batch_k_fp8_ptrs = nullptr;
+    uint8_t**        d_batch_v_fp8_ptrs = nullptr;
+    float**          d_batch_ks_ptrs = nullptr;
+    float**          d_batch_vs_ptrs = nullptr;
     __hip_bfloat16** d_batch_qsa_tail_ptrs = nullptr;
     __hip_bfloat16** d_batch_qsa_comp_ptrs = nullptr;
     __hip_bfloat16** d_batch_qsa_snap_ptrs = nullptr;
@@ -618,6 +699,10 @@ public:
     std::vector<float*>          h_batch_ssm_snap_ptrs;
     std::vector<__hip_bfloat16*> h_batch_k_ptrs;
     std::vector<__hip_bfloat16*> h_batch_v_ptrs;
+    std::vector<uint8_t*>        h_batch_k_fp8_ptrs;
+    std::vector<uint8_t*>        h_batch_v_fp8_ptrs;
+    std::vector<float*>          h_batch_ks_ptrs;
+    std::vector<float*>          h_batch_vs_ptrs;
     std::vector<__hip_bfloat16*> h_batch_qsa_tail_ptrs;
     std::vector<__hip_bfloat16*> h_batch_qsa_comp_ptrs;
     std::vector<__hip_bfloat16*> h_batch_qsa_snap_ptrs;
@@ -638,6 +723,11 @@ public:
     bool hicache_host_pinned = false;
     hipEvent_t hicache_io_ev = nullptr;
     SsdPrefixCacheStore ssd_cache;
+    double load_time_s = 0.0;
+    std::string gpu_name;
+    double vram_total_mib = 0.0;
+    bool unified_memory = false;
+    bool dense_nvfp4_prequant = false;
 
     ~Qwen4Model();
 
@@ -662,18 +752,25 @@ public:
     bool has_vision() const { return false; }
     bool ssd_cache_enabled() const { return ssd_cache.enabled(); }
     void fill_cold_moe_metrics(ColdMoeMetrics& cm) const;
+    void fill_runtime_profile(RuntimeProfile& p) const;
     bool supports_ragged_prefill() const { return false; }
-    int  max_dspark_slots() const { return df2.loaded ? (batch_spec_enabled ? max_slots : 1) : 0; }
+    int  max_dspark_slots() const { return (df2.loaded || spec_ngram) ? (batch_spec_enabled ? max_slots : 1) : 0; }
+    bool ngram_drafter_active() const { return spec_ngram; }
+    bool spec_seed_history(int slot_id, const int32_t* h_tokens, int count);
+    void ngram_observe(int slot_id, int start_pos, const int32_t* h_tokens, int count);
+    int try_draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id = 0);
+    ElasticDecodePolicy elastic_decode_policy() const {
+        return elastic_policy_for(ElasticModelFamily::Qwen4, df2.loaded, spec_ngram);
+    }
     int  effective_batch_draft_k(int batch_size, int requested_k, bool any_stochastic = false) const {
-        if (batch_size <= 1 || requested_k <= 1) return requested_k;
-        if (any_stochastic) return 0;
-        if (batch_size <= 4) return std::min(requested_k, 3);
-        return std::min(requested_k, 2);
+        return elastic_batch_draft_k(
+            elastic_decode_policy(), batch_size, requested_k, any_stochastic, max_batch_tokens);
     }
     template <typename... Args> void clear_slot_vision(Args&&...) {}
     template <typename... Args> void prepare_slot_vision(Args&&...) {}
     void set_slot_block_table(int slot_id, const int32_t* blocks, int num_blocks);
     void set_common_prefix_pages(int) {}
+    void copy_prefix_blocks(int slot_id, int begin, int end, bool restore, hipMemcpyKind kind);
     void save_boundary_snapshot(int slot_id, int snap_id);
     void restore_boundary_snapshot(int slot_id, int snap_id);
     bool export_prefix_to_ssd(int slot_id, const std::vector<int64_t>& tokens,
@@ -721,6 +818,12 @@ public:
     void print_loop_stats() const {}
     void run_tp_worker_loop() {}
     void shutdown_tp_workers() {}
+    void set_expert_pool(ExpertPoolClient* pool, int deadline_ms = kExpertPoolDefaultDeadlineMs);
+    std::string expert_pool_quant_format() const;
+    bool eval_routed_experts(
+        int layer_idx, int T, int K,
+        const uint16_t* act_bf16, const int32_t* ids, const float* weights,
+        uint16_t* out_bf16);
 
     struct StageProfile {
         double hc_ms = 0, ple_ms = 0, lin_proj_ms = 0, deltanet_ms = 0;
@@ -762,6 +865,13 @@ private:
     void forward_verify_step_gpu(int slot_id, int L);
     void forward_batch_decode_step_gpu(int B);
     void forward_batch_decode_step(const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions, int B);
+    ExpertPoolClient* expert_pool_ = nullptr;
+    int expert_pool_deadline_ms_ = kExpertPoolDefaultDeadlineMs;
+    std::mutex expert_pool_eval_mu_;
+    std::vector<uint16_t> h_pool_act_in_;
+    std::vector<int32_t> h_pool_ids_;
+    std::vector<float> h_pool_wts_;
+    std::vector<uint16_t> h_pool_out_;
 };
 
 } // namespace ink

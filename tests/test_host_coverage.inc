@@ -1380,6 +1380,68 @@ static void test_server_chat_stream_parser_think_tools_utf8() {
     EXPECT_EQ(finish, std::string("tool_calls"));
 }
 
+/** Runs `script` for a request with and without tool_choice none, streamed and not, and checks that only the second returns its call. */
+static void check_tool_choice_none(int port, const std::vector<int32_t>& script, int max_tokens, const std::string& other_finish) {
+    cov::server_fixture().model->set_script(script);
+    for (const bool none : {true, false}) {
+        const std::string extra = "\"temperature\":0,\"max_tokens\":" + std::to_string(max_tokens) +
+                                  ",\"tool_choice\":" + (none ? "\"none\"" : "\"auto\"");
+        const std::string finish = none && other_finish == "tool_calls" ? "stop" : other_finish;
+        const auto r = cov::http_req(port, "POST", "/v1/chat/completions", cov::chat_body("call f", extra));
+        EXPECT_EQ(r.status, 200);
+        const auto c = json::parse(r.body)["choices"].arr.at(0);
+        EXPECT_EQ(c["message"]["content"].as_str(), std::string("Hi"));
+        EXPECT_EQ(c["message"]["tool_calls"].arr.size(), none ? size_t{0} : size_t{1});
+        EXPECT_EQ(c["finish_reason"].as_str(), finish);
+
+        const auto rs = cov::http_req(port, "POST", "/v1/chat/completions", cov::chat_body("call f", extra + ",\"stream\":true"));
+        bool done = false;
+        size_t deltas = 0;
+        std::string content, streamed_finish;
+        const auto frames = cov::sse_frames(rs.body, &done);
+        for (const auto& f : frames) {
+            if (f["choices"].arr.empty()) continue;
+            const auto& choice = f["choices"].arr.at(0);
+            deltas += choice["delta"]["tool_calls"].arr.size();
+            content += choice["delta"]["content"].as_str();
+            if (choice["finish_reason"].is_string()) streamed_finish = choice["finish_reason"].as_str();
+        }
+        EXPECT_TRUE(done);
+        EXPECT_EQ(content, std::string("Hi"));
+        EXPECT_EQ(streamed_finish, finish);
+        EXPECT_EQ(deltas > 0, !none);
+    }
+}
+
+static void test_server_chat_tool_choice_none_drops_tool_calls() {
+    auto& fx = cov::server_fixture();
+    const auto script = [&](const std::string& call, const std::vector<int32_t>& end) {
+        std::vector<int32_t> out = cov::byte_ids(*fx.tok, "Hi");
+        out.push_back(fx.tool_open);
+        const auto ids = cov::byte_ids(*fx.tok, call);
+        out.insert(out.end(), ids.begin(), ids.end());
+        out.insert(out.end(), end.begin(), end.end());
+        return out;
+    };
+    const std::string call = R"({"name":"f","arguments":{"x":1}})";
+    const auto open_call = script(call, {});
+    check_tool_choice_none(cov::chat_port(), script(call, {fx.tool_close, fx.tok->eos_id}), 100, "tool_calls");
+    check_tool_choice_none(cov::chat_port(), open_call, static_cast<int>(open_call.size()), "length");
+
+    auto* gemma = new ink::Tokenizer(*fx.tok);
+    gemma->chat_template = ink::Tokenizer::ChatTemplate::Gemma4;
+    gemma->tool_response_id = cov::byte_ids(*fx.tok, "\x03").at(0);
+    const int port = cov::start_server<cov::ScriptedModel>([&](int p) {
+        return new ink::OpenAIServer<cov::ScriptedModel>(*fx.model, *gemma, "gemma-none", p);
+    });
+    std::vector<int32_t> end = {fx.tool_close, gemma->tool_response_id};
+    const auto invented = cov::byte_ids(*fx.tok, "invented result");
+    end.insert(end.end(), invented.begin(), invented.end());
+    end.push_back(fx.tok->eos_id);
+    check_tool_choice_none(port, script("call:f{x:1}", end), 60, "tool_calls");
+    fx.model->set_script({fx.tok->eos_id});
+}
+
 static void test_server_chat_length_utf8_flush_and_unterminated_tool() {
     auto& fx = cov::server_fixture();
     const auto& tok = *fx.tok;
@@ -1529,6 +1591,48 @@ static void test_server_loop_stop_and_note() {
     EXPECT_TRUE(content.find("stopped a repetition loop") != std::string::npos);
     EXPECT_EQ(finish, std::string("stop"));
     fx.model->set_script({tok.eos_id});
+}
+
+static void test_server_hy4_short_answers_skip_thinking() {
+    auto& fx = cov::server_fixture();
+    const std::string path = e7::tmp_path("cov_hy4_short.gguf");
+    e7::build_tiny_gguf(e7::TinySpec{}, path);
+    auto* model = new cov::ScriptedModel;
+    model->quiet = true;
+    model->n_threads = 1;
+    model->load(path, 1024, 64, 2);
+    std::remove(path.c_str());
+    auto* tok = new ink::Tokenizer(*fx.tok);
+    tok->chat_template = ink::Tokenizer::ChatTemplate::Hy4Flash;
+    auto answer = cov::byte_ids(*tok, "Hi");
+    answer.push_back(tok->eos_id);
+    model->set_script(answer);
+    const int port = cov::start_server<cov::ScriptedModel>([&](int p) {
+        return new ink::OpenAIServer<cov::ScriptedModel>(*model, *tok, "hy4-short", p);
+    });
+    const auto prompt_tokens = [&](int max_tokens, const std::string& extra) {
+        const auto r = cov::http_req(port, "POST", "/v1/chat/completions", cov::chat_body(
+            "say x", "\"temperature\":0,\"max_tokens\":" + std::to_string(max_tokens) + extra));
+        if (r.status != 200) throw std::runtime_error("status " + std::to_string(r.status) + ": " + r.body);
+        return json::parse(r.body)["usage"]["prompt_tokens"].as_int(0);
+    };
+    const int direct = prompt_tokens(100, ",\"reasoning_effort\":\"none\"");
+    const int thinking = prompt_tokens(100, ",\"reasoning_effort\":\"high\"");
+    EXPECT_TRUE(direct > 0 && thinking > 0 && direct != thinking);
+    const auto thinks = [&](int max_tokens, const std::string& extra) {
+        const int tokens = prompt_tokens(max_tokens, extra);
+        if (tokens != direct && tokens != thinking) throw std::runtime_error("unexpected prompt length");
+        return tokens == thinking;
+    };
+    const std::string reserve = ",\"reserve_answer_tokens\":128";
+    const int limit = ink::Tokenizer::kHy4FlashMinThinkingMaxTokens;
+    EXPECT_TRUE(!thinks(32, reserve));
+    EXPECT_TRUE(!thinks(32, reserve + ",\"reasoning_effort\":\"low\""));
+    EXPECT_TRUE(!thinks(limit - 1, reserve));
+    EXPECT_TRUE(thinks(limit, reserve));
+    EXPECT_TRUE(thinks(32, ""));
+    EXPECT_TRUE(thinks(32, reserve + ",\"reasoning_effort\":\"high\""));
+    EXPECT_TRUE(thinks(32, reserve + ",\"chat_template_kwargs\":{\"enable_thinking\":true}"));
 }
 
 static void test_server_client_disconnect_cancels_request() {

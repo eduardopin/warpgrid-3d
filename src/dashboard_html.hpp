@@ -47,7 +47,9 @@ html,body{margin:0;padding:0;height:100%;background:var(--bg);color:var(--text);
 .pill.err{background:var(--danger-soft);color:#b91c1c}
 .pill.ver{background:#0f172a;color:#f8fafc;border:1px solid #0f172a;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;letter-spacing:.01em}
 .pill.neutral{background:var(--surface-alt);color:var(--muted);border:1px solid var(--border)}
-.pill.model{background:var(--surface);color:var(--text);border:1px solid var(--border);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;max-width:360px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pill.split-moe{background:#ede9fe;color:#5b21b6;border:1px solid #ddd6fe}
+.pill.split-dense{background:#e0f2fe;color:#0369a1;border:1px solid #bae6fd}
+.pill.model{background:var(--surface);color:var(--text);border:1px solid var(--border);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;max-width:480px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .dot{width:7px;height:7px;border-radius:50%;background:currentColor;display:inline-block}
 .controls{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 select,input[type=text],input[type=password],input[type=search]{background:var(--surface);border:1px solid var(--border);border-radius:9px;padding:7px 11px;font:inherit;font-size:13px;color:var(--text);outline:none}
@@ -243,6 +245,14 @@ tbody tr:hover{background:#f8fbfa}
             <span class="pill" id="kv-format-badge">KV —</span>
           </div>
           <div class="stat-list" id="compression-stats"></div>
+          <div id="gpu-vram-wrap" style="display:none">
+            <div class="kpi-sub" id="gpu-vram-label">GPU VRAM: —</div>
+            <div class="bar-track"><div class="bar-fill" id="gpu-vram-bar" style="width:0%"></div></div>
+          </div>
+          <div id="gpu-gtt-wrap" style="display:none">
+            <div class="kpi-sub" id="gpu-gtt-label">GPU GTT (UMA): —</div>
+            <div class="bar-track"><div class="bar-fill" id="gpu-gtt-bar" style="width:0%"></div></div>
+          </div>
           <div class="kpi-sub" id="host-mem-label">Host RAM available: —</div>
           <div class="bar-track"><div class="bar-fill" id="host-mem-bar" style="width:0%"></div></div>
         </div>
@@ -269,6 +279,81 @@ tbody tr:hover{background:#f8fbfa}
             <span class="pill neutral" id="cache-storage-badge">—</span>
           </div>
           <div class="stat-list" id="cache-storage-stats"></div>
+        </div>
+      </div>
+
+      <div class="card" id="warplink-transport-section" style="display:none">
+        <div class="section-head">
+          <h2>WarpLink Transport</h2>
+          <span class="pill" id="warplink-transport-badge">Active</span>
+        </div>
+        <div class="stat-list" id="warplink-transport-stats"></div>
+      </div>
+
+      <div class="card" id="expert-pool-section" style="display:none">
+        <div class="section-head">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <h2>Expert Pool Cluster</h2>
+            <span class="pill split-moe" id="expert-pool-split-badge">MoE Split</span>
+          </div>
+          <span class="pill" id="expert-pool-peers-badge">0/0 Online</span>
+        </div>
+        <div class="stat-list" id="expert-pool-totals-stats"></div>
+        <div id="expert-pool-vram-wrap" style="margin-top:12px">
+          <div class="kpi-sub" id="expert-pool-vram-label">Cluster GPU VRAM / GTT: —</div>
+          <div class="bar-track"><div class="bar-fill" id="expert-pool-vram-bar" style="width:0%"></div></div>
+        </div>
+        <div tabindex="0" role="region" aria-label="Expert Pool Nodes" class="table-wrapper" style="margin-top:14px">
+          <table>
+            <thead>
+              <tr>
+                <th>Node / Role</th>
+                <th>Backend</th>
+                <th>Status</th>
+                <th>Layers</th>
+                <th>GPU VRAM / GTT</th>
+                <th>Remote Hits</th>
+                <th>Fallbacks</th>
+                <th>Timeouts</th>
+                <th>Wait EMA</th>
+              </tr>
+            </thead>
+            <tbody id="expert-pool-nodes-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card" id="pipeline-parallel-section" style="display:none">
+        <div class="section-head">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <h2>Pipeline Parallel Cluster</h2>
+            <span class="pill split-dense" id="pipeline-parallel-split-badge">Dense Split</span>
+          </div>
+          <span class="pill" id="pipeline-parallel-stages-badge">0/0 Ready</span>
+        </div>
+        <div class="stat-list" id="pipeline-parallel-totals-stats"></div>
+        <div id="pipeline-parallel-vram-wrap" style="margin-top:12px">
+          <div class="kpi-sub" id="pipeline-parallel-vram-label">Cluster GPU Memory: —</div>
+          <div class="bar-track"><div class="bar-fill" id="pipeline-parallel-vram-bar" style="width:0%"></div></div>
+        </div>
+        <div tabindex="0" role="region" aria-label="Pipeline Parallel Stages" class="table-wrapper" style="margin-top:14px">
+          <table>
+            <thead>
+              <tr>
+                <th>Stage / Role</th>
+                <th>Endpoint</th>
+                <th>Backend</th>
+                <th>Layers</th>
+                <th>Status</th>
+                <th>VRAM</th>
+                <th>Handoffs</th>
+                <th>TX / RX</th>
+                <th>RTT EMA</th>
+                <th>Fallbacks</th>
+              </tr>
+            </thead>
+            <tbody id="pipeline-parallel-nodes-tbody"></tbody>
+          </table>
         </div>
       </div>
 
@@ -484,6 +569,14 @@ tbody tr:hover{background:#f8fbfa}
     const v = num(ms);
     if (v <= 0) return "—";
     return v >= 1000 ? (fmtNum(v / 1000, 2) + " s") : (fmtNum(v, 0) + " ms");
+  }
+  function modelDisplayName(d){
+    const disp = (d && typeof d.model_display_name === "string") ? d.model_display_name.trim() : "";
+    const base = (d && typeof d.model === "string") ? d.model.trim() : "";
+    if (disp && base && disp !== base) {
+      return disp.toLowerCase().includes(base.toLowerCase()) ? disp : (disp + " (" + base + ")");
+    }
+    return disp || base;
   }
 
   function rebuildNodeSelect(){
@@ -730,14 +823,26 @@ tbody tr:hover{background:#f8fbfa}
     document.getElementById("kv-format-badge").textContent = "KV " + (p.kv_format || "—");
 
     let kvMib = 0, memTot = 0, memAvail = 0, vramTot = 0, cpuThreads = 0, vramSlots = 0, totExperts = 0, maxSeq = 0;
+    let gpuVramUsedMib = 0, gpuVramTotMib = 0, gpuGttUsedMib = 0, gpuGttTotMib = 0;
+    let gpuVramBudgetOnly = true, gpuVramAny = false;
     for (const { snap } of okSnaps) {
       const sd = snap.data || {};
       const sp = sd.runtime_profile || {};
       const shm = sd.host_memory || {};
+      const sgm = sd.gpu_memory || {};
       kvMib += num(sp.kv_total_mib);
       memTot += num(shm.total_mib);
       memAvail += num(shm.available_mib);
       vramTot += num(sp.vram_total_mib);
+      const gmTot = num(sgm.vram_total_mib);
+      if (gmTot > 0) {
+        gpuVramAny = true;
+        if (sgm.process_budget !== true) gpuVramBudgetOnly = false;
+      }
+      gpuVramUsedMib += num(sgm.vram_used_mib);
+      gpuVramTotMib += gmTot;
+      gpuGttUsedMib += num(sgm.gtt_used_mib);
+      gpuGttTotMib += num(sgm.gtt_total_mib);
       cpuThreads += num(sp.cpu_threads);
       vramSlots += num(sp.vram_expert_slots);
       totExperts += num(sp.total_experts);
@@ -760,18 +865,49 @@ tbody tr:hover{background:#f8fbfa}
       ["Max Context", maxSeq > 0 ? fmtNum(maxSeq, 0) + " tok" : "—"]
     ]);
 
+    const gpuVramWrap = document.getElementById("gpu-vram-wrap");
+    if (gpuVramTotMib > 0) {
+      const vramPct = Math.min(100, 100 * gpuVramUsedMib / gpuVramTotMib);
+      const vramFreeMib = Math.max(0, gpuVramTotMib - gpuVramUsedMib);
+      gpuVramWrap.style.display = "";
+      document.getElementById("gpu-vram-label").textContent = (gpuVramAny && gpuVramBudgetOnly)
+        ? ("GPU Metal alloc: " + fmtNum(gpuVramUsedMib / 1024, 1) + " / " + fmtNum(gpuVramTotMib / 1024, 1) +
+           " GiB budget (" + fmtNum(vramPct, 0) + "%)")
+        : ("GPU VRAM: " + fmtNum(gpuVramUsedMib / 1024, 1) + " / " + fmtNum(gpuVramTotMib / 1024, 1) +
+           " GiB used (" + fmtNum(vramPct, 0) + "% · " + fmtNum(vramFreeMib / 1024, 1) + " GiB free)");
+      document.getElementById("gpu-vram-bar").style.width = vramPct.toFixed(1) + "%";
+    } else {
+      gpuVramWrap.style.display = "none";
+      document.getElementById("gpu-vram-bar").style.width = "0%";
+    }
+
+    const gpuGttWrap = document.getElementById("gpu-gtt-wrap");
+    if (gpuGttTotMib > 0) {
+      const gttPct = Math.min(100, 100 * gpuGttUsedMib / gpuGttTotMib);
+      const gttFreeMib = Math.max(0, gpuGttTotMib - gpuGttUsedMib);
+      gpuGttWrap.style.display = "";
+      document.getElementById("gpu-gtt-label").textContent =
+        "GPU GTT (UMA): " + fmtNum(gpuGttUsedMib / 1024, 1) + " / " + fmtNum(gpuGttTotMib / 1024, 1) +
+        " GiB used (" + fmtNum(gttPct, 0) + "% · " + fmtNum(gttFreeMib / 1024, 1) + " GiB free)";
+      document.getElementById("gpu-gtt-bar").style.width = gttPct.toFixed(1) + "%";
+    } else {
+      gpuGttWrap.style.display = "none";
+      document.getElementById("gpu-gtt-bar").style.width = "0%";
+    }
+
     const memPct = memTot > 0 ? Math.min(100, 100 * memAvail / memTot) : 0;
     document.getElementById("host-mem-label").textContent = memTot > 0
       ? "Host RAM available: " + fmtNum(memAvail / 1024, 1) + " / " + fmtNum(memTot / 1024, 1) + " GiB (" + fmtNum(memPct, 0) + "%)"
       : "Host RAM available: —";
     document.getElementById("host-mem-bar").style.width = memPct.toFixed(1) + "%";
 
+    const hwVramMib = vramTot > 0 ? vramTot : gpuVramTotMib;
     const hotPool = totExperts > 0
       ? fmtNum(vramSlots, 0) + " / " + fmtNum(totExperts, 0) + " experts"
       : (has ? (p.hybrid_moe ? "On" : "Off") : "—");
     renderStatList("hardware-stats", [
       ["GPU", aggregateGpuNames(okSnaps), true],
-      ["VRAM", vramTot > 0 ? fmtNum(vramTot / 1024, 1) + " GiB" + (p.low_mem ? " · low-mem" : "") : "—"],
+      ["VRAM", hwVramMib > 0 ? fmtNum(hwVramMib / 1024, 1) + " GiB" + (p.low_mem ? " · low-mem" : "") : "—"],
       ["CPU ISA / Threads", (p.cpu_isa || "—") + (cpuThreads > 0 ? " · " + fmtNum(cpuThreads, 0) + " thr" : ""), true],
       ["Hybrid MoE Hot Pool", hotPool, true],
       ["H2D per Expert", pos(p.cal_h2d_ms) ? fmtNum(p.cal_h2d_ms, 3) + " ms" : "—"],
@@ -976,6 +1112,320 @@ tbody tr:hover{background:#f8fbfa}
     return true;
   }
 
+  function formatBackendBadge(raw){
+    const s = String(raw || "").toLowerCase();
+    if (s === "metal") return "Metal";
+    if (s === "cuda") return "CUDA";
+    if (s === "rocm" || s === "hip") return "ROCm";
+    if (s === "cpu") return "CPU";
+    return raw ? String(raw).toUpperCase() : "—";
+  }
+
+  function renderWarpLinkTransport(okSnaps){
+    const section = document.getElementById("warplink-transport-section");
+    let hasActive = false;
+    let wireMode = "none";
+    let wireRaw = 0, wireSent = 0, hedgeWins = 0, fecRec = 0, specAmort = 0;
+    for (const { snap } of okSnaps) {
+      const data = snap.data || {};
+      const pp = data.pipeline_parallel;
+      if (pp && pp.totals && num(pp.totals.stage_count) > 0) {
+        hasActive = true;
+        const t = pp.totals;
+        const pm = String(t.wire_quant_mode || "none");
+        if (wireMode === "none" && pm !== "none") wireMode = pm;
+        wireRaw += num(t.wire_bytes_raw);
+        wireSent += num(t.wire_bytes_sent);
+        hedgeWins += num(t.hedge_wins);
+        fecRec += num(t.udp_fec_recoveries);
+        if (num(t.pp_spec_rtt_amortization) > specAmort) specAmort = num(t.pp_spec_rtt_amortization);
+      }
+      const ep = data.expert_pool;
+      if (ep && ep.totals && num(ep.totals.total_peers) > 0) {
+        hasActive = true;
+        const t = ep.totals;
+        const em = String(t.wire_quant_mode || "none");
+        if (wireMode === "none" && em !== "none") wireMode = em;
+        wireRaw += num(t.wire_bytes_raw);
+        wireSent += num(t.wire_bytes_sent);
+        hedgeWins += num(t.hedge_wins);
+        fecRec += num(t.udp_fec_recoveries);
+      }
+    }
+    if (!hasActive) {
+      section.style.display = "none";
+      return false;
+    }
+    section.style.display = "";
+    const badge = document.getElementById("warplink-transport-badge");
+    badge.textContent = wireMode !== "none" ? wireMode.toUpperCase() : "Active";
+    badge.className = "pill";
+    const wireRatio = (wireSent > 0 && wireRaw > 0) ? (wireRaw / wireSent) : 1;
+    renderStatList("warplink-transport-stats", [
+      ["Wire Quant Ratio", wireMode + (wireSent > 0 ? (" (" + fmtNum(wireRatio, 2) + "x · " + fmtBytes(wireSent) + " / " + fmtBytes(wireRaw) + ")") : ""), true],
+      ["Hedge Race Wins", fmtNum(hedgeWins, 0)],
+      ["UDP FEC Recoveries", fmtNum(fecRec, 0)],
+      ["Spec RTT Amortization", specAmort > 0 ? (fmtNum(specAmort, 2) + "x") : "—"]
+    ]);
+    return true;
+  }
+
+  function renderExpertPool(okSnaps){
+    const section = document.getElementById("expert-pool-section");
+    let activeEp = null;
+    for (const { snap } of okSnaps) {
+      const ep = (snap.data || {}).expert_pool;
+      if (ep && ep.totals && num(ep.totals.total_peers) > 0) {
+        activeEp = ep;
+        break;
+      }
+    }
+    if (!activeEp) {
+      section.style.display = "none";
+      return false;
+    }
+    section.style.display = "";
+    const t = activeEp.totals || {};
+    const online = num(t.online_peers);
+    const total = num(t.total_peers);
+    const badge = document.getElementById("expert-pool-peers-badge");
+    badge.textContent = online + "/" + total + " Online";
+    badge.className = online === total ? "pill" : (online > 0 ? "pill warn" : "pill err");
+
+    renderStatList("expert-pool-totals-stats", [
+      ["Online Peers", fmtNum(online, 0) + " / " + fmtNum(total, 0)],
+      ["Remote Hits", fmtNum(t.remote_hits, 0)],
+      ["Local Fallbacks", fmtNum(t.local_fallbacks, 0)],
+      ["Timeouts / Reconnects", fmtNum(t.timeouts, 0) + " / " + fmtNum(t.reconnects, 0), true],
+      ["Exposed Wait EMA", fmtNum(t.exposed_wait_ms_ema, 2) + " ms"],
+      ["Cluster Peer BW", num(t.cluster_bw_gbps) > 0 ? fmtNum(t.cluster_bw_gbps, 0) + " GB/s" : "—"]
+    ]);
+
+    const usedBytes = num(t.cluster_gpu_mem_used_bytes);
+    const totalBytes = num(t.cluster_gpu_mem_total_bytes);
+    const vramWrap = document.getElementById("expert-pool-vram-wrap");
+    if (totalBytes > 0) {
+      const pct = Math.min(100, 100 * usedBytes / totalBytes);
+      vramWrap.style.display = "";
+      document.getElementById("expert-pool-vram-label").textContent =
+        "Cluster GPU VRAM / GTT: " + fmtBytes(usedBytes) + " / " + fmtBytes(totalBytes) + " (" + fmtNum(pct, 0) + "%)";
+      document.getElementById("expert-pool-vram-bar").style.width = pct.toFixed(1) + "%";
+    } else {
+      vramWrap.style.display = "none";
+      document.getElementById("expert-pool-vram-bar").style.width = "0%";
+    }
+
+    const tbody = document.getElementById("expert-pool-nodes-tbody");
+    const epNodes = Array.isArray(activeEp.nodes) ? activeEp.nodes : [];
+    const rows = epNodes.map(n => {
+      const tr = document.createElement("tr");
+      const th = document.createElement("th");
+      th.textContent = (n.role === "primary" ? "Primary (" + (n.address || "local") + ")" : (n.address || "peer"));
+      tr.appendChild(th);
+
+      const tdBackend = document.createElement("td");
+      const bPill = document.createElement("span");
+      bPill.className = "pill neutral";
+      bPill.textContent = formatBackendBadge(n.backend);
+      tdBackend.appendChild(bPill);
+      tr.appendChild(tdBackend);
+
+      const tdStatus = document.createElement("td");
+      const st = String(n.status || "offline").toLowerCase();
+      const sPill = document.createElement("span");
+      sPill.className = st === "online" ? "pill" : (st === "degraded" ? "pill warn" : "pill err");
+      sPill.textContent = st.toUpperCase();
+      tdStatus.appendChild(sPill);
+      tr.appendChild(tdStatus);
+
+      const tdLayers = document.createElement("td");
+      tdLayers.className = "mono";
+      const ls = num(n.layer_start);
+      const le = num(n.layer_end);
+      tdLayers.textContent = (n.role === "primary" || le < ls) ? "Primary" : ("L" + ls + "\u2013" + le);
+      tr.appendChild(tdLayers);
+
+      const tdMem = document.createElement("td");
+      const nu = num(n.gpu_mem_used_bytes);
+      const nt = num(n.gpu_mem_total_bytes);
+      if (nt > 0) {
+        const npct = Math.min(100, 100 * nu / nt);
+        const lbl = document.createElement("div");
+        lbl.textContent = fmtBytes(nu) + " / " + fmtBytes(nt) + " (" + fmtNum(npct, 0) + "%)";
+        const track = document.createElement("div");
+        track.className = "bar-track";
+        track.style.marginTop = "4px";
+        const fill = document.createElement("div");
+        fill.className = "bar-fill";
+        fill.style.width = npct.toFixed(1) + "%";
+        track.appendChild(fill);
+        tdMem.append(lbl, track);
+      } else {
+        tdMem.textContent = "—";
+      }
+      tr.appendChild(tdMem);
+
+      const tdHits = document.createElement("td");
+      tdHits.textContent = n.role === "primary" ? "—" : fmtNum(n.remote_hits, 0);
+      tr.appendChild(tdHits);
+
+      const tdFb = document.createElement("td");
+      tdFb.textContent = fmtNum(n.local_fallbacks, 0);
+      tr.appendChild(tdFb);
+
+      const tdTo = document.createElement("td");
+      tdTo.textContent = n.role === "primary" ? "—" : fmtNum(n.timeouts, 0);
+      tr.appendChild(tdTo);
+
+      const tdWait = document.createElement("td");
+      tdWait.textContent = fmtNum(n.exposed_wait_ms_ema, 2) + " ms";
+      tr.appendChild(tdWait);
+      return tr;
+    });
+    tbody.replaceChildren(...rows);
+    return true;
+  }
+
+  function renderPipelineParallel(okSnaps){
+    const section = document.getElementById("pipeline-parallel-section");
+    let activePp = null;
+    for (const { snap } of okSnaps) {
+      const pp = (snap.data || {}).pipeline_parallel;
+      if (pp && pp.totals && num(pp.totals.stage_count) > 0) {
+        activePp = pp;
+        break;
+      }
+    }
+    if (!activePp) {
+      section.style.display = "none";
+      return false;
+    }
+    section.style.display = "";
+    const t = activePp.totals || {};
+    const ready = num(t.ready_stages);
+    const total = num(t.stage_count);
+    const fbStages = num(t.fallback_stages);
+    const splitBadge = document.getElementById("pipeline-parallel-split-badge");
+    const splitMode = String(activePp.split_mode || t.split_mode || "dense").toLowerCase();
+    splitBadge.textContent = splitMode === "moe" ? "MoE Split" : "Dense Split";
+    splitBadge.className = splitMode === "moe" ? "pill split-moe" : "pill split-dense";
+
+    const badge = document.getElementById("pipeline-parallel-stages-badge");
+    badge.textContent = fbStages > 0
+      ? (ready + "/" + total + " Ready (" + fbStages + " Failover)")
+      : (ready + "/" + total + " Ready");
+    badge.className = (fbStages > 0) ? "pill err" : (ready === total ? "pill" : "pill warn");
+
+    const usedBytes = num(t.cluster_gpu_mem_used_bytes);
+    const totalBytes = num(t.cluster_gpu_mem_total_bytes);
+    const vramPct = totalBytes > 0 ? Math.min(100, 100 * usedBytes / totalBytes) : 0;
+
+    const wireMode = String(t.wire_quant_mode || "none");
+    const wireRaw = num(t.wire_bytes_raw);
+    const wireSent = num(t.wire_bytes_sent);
+    const wireRatio = (wireSent > 0 && wireRaw > 0) ? (wireRaw / wireSent) : 1;
+    renderStatList("pipeline-parallel-totals-stats", [
+      ["Stages Ready", fmtNum(ready, 0) + " / " + fmtNum(total, 0) + (fbStages > 0 ? (" · " + fmtNum(fbStages, 0) + " failover") : ""), true],
+      ["Total Layers", fmtNum(t.total_layers, 0)],
+      ["Cluster GPU Memory", totalBytes > 0 ? (fmtBytes(usedBytes) + " / " + fmtBytes(totalBytes) + " (" + fmtNum(vramPct, 0) + "%)") : "—", true],
+      ["Activation Handoffs", fmtNum(t.total_handoffs, 0)],
+      ["Traffic (TX / RX)", fmtBytes(t.total_bytes_tx) + " / " + fmtBytes(t.total_bytes_rx), true],
+      ["Wire Quant", wireMode + (wireMode !== "none" && wireSent > 0 ? (" (" + fmtNum(wireRatio, 2) + "x)") : "")],
+      ["Stage RTT EMA", fmtNum(t.stage_rtt_ema_ms, 2) + " ms"],
+      ["Failovers", fmtNum(t.total_fallbacks, 0)]
+    ]);
+
+    const vramWrap = document.getElementById("pipeline-parallel-vram-wrap");
+    if (totalBytes > 0) {
+      vramWrap.style.display = "";
+      document.getElementById("pipeline-parallel-vram-label").textContent =
+        "Cluster GPU Memory: " + fmtBytes(usedBytes) + " / " + fmtBytes(totalBytes) + " (" + fmtNum(vramPct, 0) + "%)";
+      document.getElementById("pipeline-parallel-vram-bar").style.width = vramPct.toFixed(1) + "%";
+    } else {
+      vramWrap.style.display = "none";
+      document.getElementById("pipeline-parallel-vram-bar").style.width = "0%";
+    }
+
+    const tbody = document.getElementById("pipeline-parallel-nodes-tbody");
+    const ppNodes = Array.isArray(activePp.nodes) ? activePp.nodes : [];
+    const rows = ppNodes.map(n => {
+      const tr = document.createElement("tr");
+      const th = document.createElement("th");
+      const roleStr = String(n.role || "stage");
+      const roleLabel = roleStr.charAt(0).toUpperCase() + roleStr.slice(1);
+      th.textContent = "Stage " + fmtNum(n.rank, 0) + " (" + roleLabel + ")";
+      tr.appendChild(th);
+
+      const tdEp = document.createElement("td");
+      tdEp.className = "mono";
+      tdEp.textContent = n.endpoint || "local";
+      tr.appendChild(tdEp);
+
+      const tdBackend = document.createElement("td");
+      const bPill = document.createElement("span");
+      bPill.className = "pill neutral";
+      bPill.textContent = formatBackendBadge(n.backend);
+      tdBackend.appendChild(bPill);
+      tr.appendChild(tdBackend);
+
+      const tdLayers = document.createElement("td");
+      tdLayers.className = "mono";
+      const ls = num(n.layer_start);
+      const le = num(n.layer_end);
+      const lc = num(n.layer_count);
+      tdLayers.textContent = (le >= ls && lc > 0) ? ("L" + ls + "\u2013" + le + " (" + fmtNum(lc, 0) + ")") : "—";
+      tr.appendChild(tdLayers);
+
+      const tdStatus = document.createElement("td");
+      const st = String(n.status || "DEGRADED").toUpperCase();
+      const sPill = document.createElement("span");
+      sPill.className = st === "READY" ? "pill" : (st === "FAILOVER" ? "pill err" : "pill warn");
+      sPill.textContent = st;
+      tdStatus.appendChild(sPill);
+      tr.appendChild(tdStatus);
+
+      const tdMem = document.createElement("td");
+      const nu = num(n.gpu_mem_used_bytes);
+      const nt = num(n.gpu_mem_total_bytes);
+      if (nt > 0) {
+        const npct = Math.min(100, 100 * nu / nt);
+        const lbl = document.createElement("div");
+        lbl.textContent = fmtBytes(nu) + " / " + fmtBytes(nt) + " (" + fmtNum(npct, 0) + "%)";
+        const track = document.createElement("div");
+        track.className = "bar-track";
+        track.style.marginTop = "4px";
+        const fill = document.createElement("div");
+        fill.className = "bar-fill";
+        fill.style.width = npct.toFixed(1) + "%";
+        track.appendChild(fill);
+        tdMem.append(lbl, track);
+      } else {
+        tdMem.textContent = "—";
+      }
+      tr.appendChild(tdMem);
+
+      const tdHandoffs = document.createElement("td");
+      tdHandoffs.textContent = fmtNum(n.handoffs, 0);
+      tr.appendChild(tdHandoffs);
+
+      const tdTraffic = document.createElement("td");
+      tdTraffic.className = "mono";
+      tdTraffic.textContent = fmtBytes(n.bytes_tx) + " / " + fmtBytes(n.bytes_rx);
+      tr.appendChild(tdTraffic);
+
+      const tdRtt = document.createElement("td");
+      tdRtt.textContent = fmtNum(n.rtt_ema_ms, 2) + " ms";
+      tr.appendChild(tdRtt);
+
+      const tdFb = document.createElement("td");
+      tdFb.textContent = fmtNum(n.fallbacks, 0);
+      tr.appendChild(tdFb);
+      return tr;
+    });
+    tbody.replaceChildren(...rows);
+    return true;
+  }
+
   function renderAll(){
     const activeList = selectedNodeId === "all" ? nodes : nodes.filter(n => n.id === selectedNodeId);
     const okSnaps = activeList.map(n => ({ node: n, snap: lastSnapshots[n.id] })).filter(x => x.snap && x.snap.ok);
@@ -1017,8 +1467,9 @@ tbody tr:hover{background:#f8fbfa}
       if (typeof d.version === "string" && d.version.trim() && !versions.includes(d.version.trim())) {
         versions.push(d.version.trim());
       }
-      if (typeof d.model === "string" && d.model.trim() && !models.includes(d.model.trim())) {
-        models.push(d.model.trim());
+      const mDisp = modelDisplayName(d);
+      if (mDisp && !models.includes(mDisp)) {
+        models.push(mDisp);
       }
       const lat = d.latency || {};
       const kv = d.kv_cache || {};
@@ -1118,6 +1569,9 @@ tbody tr:hover{background:#f8fbfa}
     const tsGrid = document.getElementById("tiering-storage-grid");
     tsGrid.style.display = (coldVis || csVis) ? "" : "none";
     tsGrid.classList.toggle("single", (coldVis ? 1 : 0) + (csVis ? 1 : 0) === 1);
+    renderWarpLinkTransport(okSnaps);
+    renderExpertPool(okSnaps);
+    renderPipelineParallel(okSnaps);
 
     const bucketMap = new Map();
     for (const h of mergedHistory) {
@@ -1144,7 +1598,7 @@ tbody tr:hover{background:#f8fbfa}
       const tps = num(lat.live_tok_per_sec);
       return '<tr><th>' + esc(n.name) + '</th>' +
         '<td class="mono">' + esc(d.version || "—") + '</td>' +
-        '<td>' + esc(d.model || "—") + '</td>' +
+        '<td>' + esc(modelDisplayName(d) || "—") + '</td>' +
         '<td class="mono">' + esc(d.backend || "—") + '</td>' +
         '<td><span class="status-tag ok"><span class="dot"></span>Active</span></td>' +
         '<td>' + fmtNum(kv.utilization_pct, 1) + '%</td>' +
