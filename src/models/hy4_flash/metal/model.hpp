@@ -88,7 +88,9 @@ public:
     bool ssd_only_snapshots() const noexcept { return false; }
     bool snapshots_include_dspark() const noexcept { return false; }
     bool supports_ragged_prefill() const noexcept { return false; }
-    int inplace_prefix_max_truncate() const noexcept { return 0; }
+    int inplace_prefix_max_truncate() const noexcept {
+        return cfg.inplace_max_truncate_for(max_seq_len, max_chunk);
+    }
     int dspark_swa_window() const noexcept { return 0; }
     int dspark_kv_capacity() const noexcept { return 0; }
     int prefill_mega_chunk_size() const noexcept { return max_chunk; }
@@ -104,7 +106,13 @@ public:
     }
     bool drafts_all_slots_together() const noexcept { return dfly_active(); }
     ElasticDecodePolicy elastic_decode_policy() const {
-        return elastic_policy_for(ElasticModelFamily::GenericGguf, false, false);
+        ElasticDecodePolicy p = elastic_policy_for(ElasticModelFamily::DeepSeekV41, false, false);
+        p.max_solo_k = std::max(p.max_solo_k, draft_k);
+        p.initial_solo_k = std::max(1, draft_k);
+        p.max_batch_k_c2 = std::max(p.max_batch_k_c2, draft_k);
+        p.max_batch_k_c4 = std::max(p.max_batch_k_c4, draft_k);
+        p.allow_pause_to_zero = false;
+        return p;
     }
     template <typename... Args> bool export_prefix_to_ssd(Args&&...) { return false; }
     template <typename... Args> bool import_prefix_from_ssd(Args&&...) { return false; }
